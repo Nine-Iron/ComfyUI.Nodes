@@ -14,7 +14,9 @@ in, the remaining slots are filled at random from the sweep/random ones, and
 the rest run at strength 0. The values go into the loaders' own widgets, so the
 workflow saved in each image shows what was really used. With Sampler Sweep or
 Checkpoint Sweep also installed, all sweep nodes share one counter and together
-cover every combination.
+cover every combination. Checkpoint Sweep's random_loras = 'same for every
+checkpoint' makes this node pick its LoRA set once per pass and use it on every
+checkpoint, instead of a new random set each run.
 
 Wire it in after a LoRA loader chain (MODEL/CLIP in, MODEL/CLIP out) to list
 the LoRAs upstream of it only; with nothing wired in it lists every LoRA loader

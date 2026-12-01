@@ -9,7 +9,7 @@ import { app } from "../../scripts/app.js";
 // each ship a copy; whichever loads first creates it and the others register
 // into it, so all sweep nodes in a workflow share one counter (a full grid of
 // runs). Keep the copies identical and bump ENGINE_VERSION in all of them.
-const ENGINE_VERSION = 4;
+const ENGINE_VERSION = 5;
 
 function createEngine(app, previous) {
   const KINDS = { ...(previous?.KINDS ?? {}) };
@@ -209,8 +209,9 @@ function createEngine(app, previous) {
     return out;
   }
 
-  function describe(pl, vals, ran = false) {
-    if (pl.kind.describe) return pl.kind.describe(pl, vals, ran, H);
+  // ctx = {index, total, plans, graph}: the run being described / applied.
+  function describe(pl, vals, ran = false, ctx) {
+    if (pl.kind.describe) return pl.kind.describe(pl, vals, ran, H, ctx);
     const kind = pl.kind;
     const bits = [];
     for (const p of kind.params) {
@@ -225,8 +226,8 @@ function createEngine(app, previous) {
   }
 
   // Writes the values into the target nodes' widgets.
-  function apply(pl, vals) {
-    if (pl.kind.apply) return pl.kind.apply(pl, vals, H) ?? [];
+  function apply(pl, vals, ctx) {
+    if (pl.kind.apply) return pl.kind.apply(pl, vals, H, ctx) ?? [];
     const skipped = [];
     for (const t of pl.tgs) {
       for (const p of pl.kind.params) {
@@ -258,6 +259,7 @@ function createEngine(app, previous) {
     const gp = globalPlan(graph);
     const idx = getIndex(gp);
     const vals = valuesAt(gp, idx, false);
+    const ctx = { index: idx, total: gp.total, plans: gp.plans, graph };
     const shared = gp.plans.filter((pl) => pl.ok).length > 1 ? " across all sweep nodes" : "";
     for (const n of graphNodes(graph)) {
       if (!kindOf(n)) continue;
@@ -267,7 +269,7 @@ function createEngine(app, previous) {
       const head = gp.sweep.length ? `${gp.total} combinations${shared} (set Run count to ${gp.total}). Next #${idx + 1}` : "Next";
       const on = pl.targetText ?? (isConnected(n) ? ` → ${pl.tgs.map(nameOf).join(", ")}` : ` → all ${pl.tgs.length} ${pl.kind.noun}(s)`);
       const warn = pl.warnings.length ? ` ⚠ ${pl.warnings.join("; ")}` : "";
-      setStatus(n, `${head}: ${describe(pl, vals.get(n))}${on}${warn}`);
+      setStatus(n, `${head}: ${describe(pl, vals.get(n), false, ctx)}${on}${warn}`);
     }
   }
 
@@ -281,14 +283,15 @@ function createEngine(app, previous) {
     if (!gp.plans.some((pl) => pl.ok)) return previewAll(graph);
     const idx = getIndex(gp);
     const vals = valuesAt(gp, idx, true);
+    const ctx = { index: idx, total: gp.total, plans: gp.plans, graph };
     const next = gp.sweep.length ? (idx + 1) % gp.total : 0;
     setIndex(graph, next);
     for (const pl of gp.plans) {
       if (!pl.ok) { setStatus(pl.node, pl.errors.join("; ") || "every setting is off"); continue; }
-      const skipped = apply(pl, vals.get(pl.node));
+      const skipped = apply(pl, vals.get(pl.node), ctx);
       const tag = gp.sweep.length ? `#${idx + 1}/${gp.total} ` : "";
       const done = gp.sweep.length && next === 0 ? " (sweep done, starts over)" : "";
-      setStatus(pl.node, `Ran ${tag}${describe(pl, vals.get(pl.node), true)}${done}${skipped.length ? ` [skipped: ${skipped.join(", ")}]` : ""}`);
+      setStatus(pl.node, `Ran ${tag}${describe(pl, vals.get(pl.node), true, ctx)}${done}${skipped.length ? ` [skipped: ${skipped.join(", ")}]` : ""}`);
     }
   }
 
@@ -369,6 +372,10 @@ function sweepEngine(app) {
   return window.__comfySweepEngine;
 }
 
+// random_loras: LoRA Sweep keeps one LoRA set (its "on" LoRAs plus the random
+// fill up to max_loras, with strengths) for every model of a pass.
+const HOLD = "same for every checkpoint";
+
 sweepEngine(app).KINDS.CheckpointSweep = {
   noun: "model loader",
   order: -1,
@@ -376,6 +383,19 @@ sweepEngine(app).KINDS.CheckpointSweep = {
     { name: "checkpoints", mode: "checkpoint_mode", target: "ckpt_name", kind: "combo" },
     { name: "diffusion_models", mode: "diffusion_mode", target: "unet_name", kind: "combo" },
   ],
+
+  // The model names, then what the LoRA Sweep (if any) does across them.
+  describe(pl, vals, ran, H, ctx) {
+    const bits = [];
+    for (const p of pl.kind.params) if (vals[p.target] !== undefined) bits.push(String(vals[p.target]));
+    let text = bits.join(" · ") || "nothing set";
+    const graph = ctx?.graph ?? pl.node.graph;
+    const loraOn = H.graphNodes(graph).some((n) => H.classOf(n) === "LoraSweep"
+      && H.widget(n, "enabled")?.value && n.mode !== 2 && n.mode !== 4);
+    const hold = H.widget(pl.node, "random_loras")?.value === HOLD;
+    text += loraOn ? ` · LoRAs: ${hold ? "same pick for every checkpoint" : "new pick each run"}` : " · (no LoRA Sweep)";
+    return text;
+  },
 };
 
 app.registerExtension({

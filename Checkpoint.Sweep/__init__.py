@@ -16,9 +16,15 @@ Wire it in after a loader (MODEL/CLIP/VAE in, the same out) to sweep that
 loader only; with nothing wired in it drives every loader. The sweep itself
 happens in the browser (web/checkpoint_sweep.js); on the server the node just
 passes everything through.
+
+random_loras: with LoRA Sweep in the workflow, 'same for every checkpoint'
+makes it pick its LoRA set (the 'on' LoRAs plus the random fill up to
+max_loras, with strengths) once per pass and use it on every checkpoint, so
+the checkpoints are compared on the same LoRAs. 'new each run' re-rolls every run.
 """
 
 MODES = ["off", "sweep", "random"]
+LORA_MODES = ["new each run", "same for every checkpoint"]
 
 
 class CheckpointSweep:
@@ -30,7 +36,8 @@ class CheckpointSweep:
                    "before each run: 'sweep' steps through the list (one per run), 'random' picks one. "
                    "Several sweep nodes in one workflow share one counter, and the model changes slowest, "
                    "so each model is loaded once. Wire a loader's outputs through it to sweep that loader "
-                   "only; with nothing wired in it drives every loader.")
+                   "only; with nothing wired in it drives every loader. random_loras: with a LoRA Sweep, "
+                   "'same for every checkpoint' uses one random LoRA set for every checkpoint of a pass.")
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -46,6 +53,12 @@ class CheckpointSweep:
                                    "tooltip": "unet_name on diffusion model loaders (Load Diffusion Model, "
                                               "GGUF): off, sweep, or random."}),
                 "diffusion_models": ("STRING", {"default": "*", "multiline": False, "tooltip": lists}),
+                "random_loras": (LORA_MODES, {"default": "new each run",
+                                 "tooltip": "With a LoRA Sweep in the workflow: 'new each run' picks new random "
+                                            "LoRAs (and strengths) every run; 'same for every checkpoint' picks "
+                                            "the LoRA set once (the 'on' LoRAs plus the random fill up to "
+                                            "max_loras) and uses it on every checkpoint of the pass, then picks "
+                                            "a new set when the sweep starts over."}),
             },
             "optional": {
                 "model": ("MODEL", {"tooltip": "Wire a loader's MODEL output in here (and on) to sweep that "

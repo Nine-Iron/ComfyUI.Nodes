@@ -8,7 +8,7 @@ import { app } from "../../scripts/app.js";
 // each ship a copy; whichever loads first creates it and the others register
 // into it, so all sweep nodes in a workflow share one counter (a full grid of
 // runs). Keep the copies identical and bump ENGINE_VERSION in all of them.
-const ENGINE_VERSION = 4;
+const ENGINE_VERSION = 5;
 
 function createEngine(app, previous) {
   const KINDS = { ...(previous?.KINDS ?? {}) };
@@ -208,8 +208,9 @@ function createEngine(app, previous) {
     return out;
   }
 
-  function describe(pl, vals, ran = false) {
-    if (pl.kind.describe) return pl.kind.describe(pl, vals, ran, H);
+  // ctx = {index, total, plans, graph}: the run being described / applied.
+  function describe(pl, vals, ran = false, ctx) {
+    if (pl.kind.describe) return pl.kind.describe(pl, vals, ran, H, ctx);
     const kind = pl.kind;
     const bits = [];
     for (const p of kind.params) {
@@ -224,8 +225,8 @@ function createEngine(app, previous) {
   }
 
   // Writes the values into the target nodes' widgets.
-  function apply(pl, vals) {
-    if (pl.kind.apply) return pl.kind.apply(pl, vals, H) ?? [];
+  function apply(pl, vals, ctx) {
+    if (pl.kind.apply) return pl.kind.apply(pl, vals, H, ctx) ?? [];
     const skipped = [];
     for (const t of pl.tgs) {
       for (const p of pl.kind.params) {
@@ -257,6 +258,7 @@ function createEngine(app, previous) {
     const gp = globalPlan(graph);
     const idx = getIndex(gp);
     const vals = valuesAt(gp, idx, false);
+    const ctx = { index: idx, total: gp.total, plans: gp.plans, graph };
     const shared = gp.plans.filter((pl) => pl.ok).length > 1 ? " across all sweep nodes" : "";
     for (const n of graphNodes(graph)) {
       if (!kindOf(n)) continue;
@@ -266,7 +268,7 @@ function createEngine(app, previous) {
       const head = gp.sweep.length ? `${gp.total} combinations${shared} (set Run count to ${gp.total}). Next #${idx + 1}` : "Next";
       const on = pl.targetText ?? (isConnected(n) ? ` → ${pl.tgs.map(nameOf).join(", ")}` : ` → all ${pl.tgs.length} ${pl.kind.noun}(s)`);
       const warn = pl.warnings.length ? ` ⚠ ${pl.warnings.join("; ")}` : "";
-      setStatus(n, `${head}: ${describe(pl, vals.get(n))}${on}${warn}`);
+      setStatus(n, `${head}: ${describe(pl, vals.get(n), false, ctx)}${on}${warn}`);
     }
   }
 
@@ -280,14 +282,15 @@ function createEngine(app, previous) {
     if (!gp.plans.some((pl) => pl.ok)) return previewAll(graph);
     const idx = getIndex(gp);
     const vals = valuesAt(gp, idx, true);
+    const ctx = { index: idx, total: gp.total, plans: gp.plans, graph };
     const next = gp.sweep.length ? (idx + 1) % gp.total : 0;
     setIndex(graph, next);
     for (const pl of gp.plans) {
       if (!pl.ok) { setStatus(pl.node, pl.errors.join("; ") || "every setting is off"); continue; }
-      const skipped = apply(pl, vals.get(pl.node));
+      const skipped = apply(pl, vals.get(pl.node), ctx);
       const tag = gp.sweep.length ? `#${idx + 1}/${gp.total} ` : "";
       const done = gp.sweep.length && next === 0 ? " (sweep done, starts over)" : "";
-      setStatus(pl.node, `Ran ${tag}${describe(pl, vals.get(pl.node), true)}${done}${skipped.length ? ` [skipped: ${skipped.join(", ")}]` : ""}`);
+      setStatus(pl.node, `Ran ${tag}${describe(pl, vals.get(pl.node), true, ctx)}${done}${skipped.length ? ` [skipped: ${skipped.join(", ")}]` : ""}`);
     }
   }
 
