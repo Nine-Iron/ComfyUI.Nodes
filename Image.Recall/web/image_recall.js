@@ -8,7 +8,15 @@ import { api } from "../../scripts/api.js";
 
 const RECALL = "ImageRecall";
 const FROM_IMAGE = "(from image)";
-const MODES = ["outpaint", "outpaint + upscale", "upscale"];
+const MODES = ["outpaint", "outpaint + upscale", "upscale", "fill black", "fill black + upscale"];
+const isFill = (mode) => String(mode ?? "").startsWith("fill");
+const hasStep2 = (mode) => ["outpaint + upscale", "upscale", "fill black + upscale"].includes(mode);
+// Mirrors fill_size() in __init__.py: the picture's own shape at about 1 megapixel.
+function fillSize(srcW, srcH) {
+  const a = srcW / srcH;
+  const w = Math.max(8, Math.round(Math.sqrt(1024 * 1024 * a) / 8) * 8);
+  return [w, Math.max(8, Math.round(w / a / 8) * 8)];
+}
 const ASPECTS = ["16:9", "9:16", "21:9", "9:21", "4:3", "3:4", "3:2", "2:3", "1:1"];
 const ANCHORS = ["center", "left", "right", "top", "bottom"];
 const BUCKETS = { "16:9": [1344, 768], "9:16": [768, 1344], "21:9": [1536, 640], "9:21": [640, 1536],
@@ -185,13 +193,14 @@ function syncUpscaleAspect(t) {
   const mode = widget(t.recall, "mode")?.value;
   const canvas = byType(t, "OutpaintCanvas");
   const up = byType(t, "UpscaleSize");
-  const auto = mode === "upscale" ? FROM_IMAGE : widget(canvas, "aspect")?.value ?? "16:9";
+  const auto = mode === "upscale" || isFill(mode) ? FROM_IMAGE : widget(canvas, "aspect")?.value ?? "16:9";
   if (up) setWidget(up, "aspect", upShape(t) === UP_AUTO ? auto : upShape(t));
 }
 
 // Blend slider (0..100): keep the dropped picture <-> let the generated scene eat it.
 // 0..70 widens the feather from 8 px to half the picture; 70..100 also redraws the picture itself (up to 0.85).
 const BLEND_FEATHER_END = 70;
+const FILL_FEATHER_MAX = 128; // fill mode: the blend slider's widest ease-out (the node caps it at 256)
 const BLEND_REPAINT_MAX = 0.85;
 function blendParams(b, placed) {
   const maxF = Math.max(8, Math.floor(Math.min(placed.w, placed.h) / 2 / 8) * 8);
@@ -256,7 +265,8 @@ function snapshot(t) {
     prompt_prefix: v(t.recall, "prompt_prefix"),
     canvas: canvas ? { aspect: v(canvas, "aspect"), anchor: v(canvas, "anchor"), feather: v(canvas, "feather"),
       resize_width: v(canvas, "resize_width"), resize_height: v(canvas, "resize_height"),
-      repaint_original: v(canvas, "repaint_original") } : undefined,
+      repaint_original: v(canvas, "repaint_original"), fill_black: v(canvas, "fill_black"),
+      black_tolerance: v(canvas, "black_tolerance"), fill_reach: v(canvas, "fill_reach") } : undefined,
     upscale: up ? { long_side: v(up, "long_side") } : undefined,
     render: renderScale(t) ? { crop: v(renderScale(t), "crop") } : undefined,
     props: { imageRecallBlend: t.host.properties?.imageRecallBlend, imageRecallUpAspect: t.host.properties?.imageRecallUpAspect,
@@ -454,6 +464,36 @@ function select(options, value, onchange, width = "auto") {
   for (const o of opts) s.append(el("option", { value: o, textContent: o, selected: o === value }));
   return s;
 }
+// A dropdown box that opens ComfyUI's list menu (the one rgthree's Power Lora Loader uses),
+// where typing filters the entries by name/path. items: array or () => array.
+function listBox(label, items, title, onPick, { color } = {}) {
+  const b = el("button", { title: `${title} (type in the list to search)`,
+    style: { ...css.input, width: "100%", textAlign: "left", cursor: "pointer", display: "flex",
+      justifyContent: "space-between", gap: "6px", ...(color ? { color } : {}) } },
+    el("span", { textContent: label, style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }),
+    el("span", { textContent: "▾" }));
+  b.onclick = (e) => {
+    const list = typeof items === "function" ? items() : items;
+    const LG = window.LiteGraph;
+    if (!LG?.ContextMenu || !list?.length) return;
+    let event = e;
+    if (!e.clientX && !e.clientY) { // opened from the keyboard: put the menu under the box
+      const r = b.getBoundingClientRect();
+      event = new MouseEvent("click", { clientX: r.left, clientY: r.bottom });
+    }
+    new LG.ContextMenu(list, {
+      event,
+      title,
+      scale: Math.max(1, app.canvas?.ds?.scale ?? 1),
+      className: "dark",
+      callback: (value) => {
+        const name = typeof value === "string" ? value : value?.content;
+        if (name) onPick(name);
+      },
+    });
+  };
+  return b;
+}
 function num(value, step, onchange, width = "70px") {
   const i = el("input", { type: "number", step, value, style: { ...css.input, width },
     onchange: () => onchange(i.value === "" ? null : Number(i.value)) });
@@ -497,13 +537,13 @@ function makePanel(t) {
     const [sw, sh] = (last?.size ?? "1024x1024").split("x").map(Number);
     let base = [sw, sh];
     if (mode !== "upscale") {
-      const [W, H] = BUCKETS[widget(canvas, "aspect")?.value ?? "16:9"] ?? [1344, 768];
+      const [W, H] = isFill(mode) ? fillSize(sw, sh) : BUCKETS[widget(canvas, "aspect")?.value ?? "16:9"] ?? [1344, 768];
       const u = ((W * H) / 2 ** 20) * (s.steps ?? 25) * calls;
       units += u;
       base = [W, H];
-      lines.push(`Step 1 outpaint: ${W}x${H} x ${s.steps} steps${calls > 1 ? ` x ${calls} calls` : ""}`);
+      lines.push(`Step 1 ${isFill(mode) ? "fill" : "outpaint"}: ${W}x${H} x ${s.steps} steps${calls > 1 ? ` x ${calls} calls` : ""}`);
     }
-    if (mode !== "outpaint") {
+    if (hasStep2(mode)) {
       const z = upscaleSize(base[0], base[1], widget(up, "aspect")?.value ?? FROM_IMAGE,
         Number(widget(up, "long_side")?.value ?? 1920));
       const st = Number(widget(s2, "steps")?.value ?? s.steps ?? 25);
@@ -522,6 +562,7 @@ function makePanel(t) {
   function render(r, error) {
     last = r ?? last;
     lastError = error ?? null;
+    const keep = focusState();
     root.replaceChildren();
     const image = widget(t.recall, "image")?.value;
     const mode = widget(t.recall, "mode")?.value ?? MODES[1];
@@ -583,7 +624,11 @@ function makePanel(t) {
     const choices = last?.choices ?? {};
     // model
     root.append(el("div", { style: css.head, textContent: "Model" }));
-    root.append(row("Checkpoint", select(choices.checkpoints ?? [], s.checkpoint, (v) => edit("checkpoint", v), "100%")));
+    const ckpts = choices.checkpoints ?? [];
+    const ck = s.checkpoint || FROM_IMAGE;
+    const ckKnown = ck === FROM_IMAGE || ckpts.includes(ck);
+    root.append(row("Checkpoint", listBox((ckKnown ? "" : "missing: ") + ck, () => [FROM_IMAGE, ...ckpts],
+      "Choose a checkpoint", (name) => edit("checkpoint", name), { color: ckKnown ? undefined : "#f6a" })));
     const loras = Array.isArray(s.loras) ? s.loras : [];
     loras.forEach((l, i) => {
       const upd = (k, v) => { const ls = readSettings(t).loras ?? []; ls[i] = { ...ls[i], [k]: v }; edit("loras", ls); };
@@ -600,26 +645,10 @@ function makePanel(t) {
     // Add LoRA: a dropdown box like the checkpoint one. It opens ComfyUI's list menu (the same one
     // rgthree's Power Lora Loader uses), where typing filters the LoRAs by name/path.
     const addLora = (name) => edit("loras", [...(readSettings(t).loras ?? []), { name, on: true, model: 1, clip: 1 }]);
-    const addBox = el("button", { title: "Add a LoRA (type in the list to search)",
-      style: { ...css.input, width: "100%", textAlign: "left", cursor: "pointer", display: "flex",
-        justifyContent: "space-between" } },
-      el("span", { textContent: "Add LoRA…" }), el("span", { textContent: "▾" }));
-    addBox.onclick = (e) => {
+    const addBox = listBox("Add LoRA…", () => {
       const taken = new Set((readSettings(t).loras ?? []).map((l) => l.name));
-      const items = (choices.loras ?? []).filter((n) => !taken.has(n));
-      const LG = window.LiteGraph;
-      if (!LG?.ContextMenu || !items.length) return;
-      new LG.ContextMenu(items, {
-        event: e,
-        title: "Choose a lora",
-        scale: Math.max(1, app.canvas?.ds?.scale ?? 1),
-        className: "dark",
-        callback: (value) => {
-          const name = typeof value === "string" ? value : value?.content;
-          if (name) addLora(name);
-        },
-      });
-    };
+      return (choices.loras ?? []).filter((n) => !taken.has(n));
+    }, "Choose a lora", addLora);
     root.append(row("Add LoRA", addBox));
 
     // LoRA tags (the picker inside the subgraph adds the active ones to the prompt at queue time)
@@ -701,17 +730,32 @@ function makePanel(t) {
 
     // outpaint
     const canvas = byType(t, "OutpaintCanvas");
+    const fill = isFill(mode);
+    if (canvas && widget(canvas, "fill_black") && widget(canvas, "fill_black").value !== fill) {
+      setWidget(canvas, "fill_black", fill);
+      changed();
+    }
+    if (mode !== "upscale" && canvas && fill) {
+      root.append(el("div", { style: css.head, textContent: "Step 1 - Fill black areas" }));
+      root.append(row("Black up to", num(widget(canvas, "black_tolerance")?.value ?? 0.06, 0.01, (v) => {
+        setWidget(canvas, "black_tolerance", Math.min(0.5, Math.max(0, v ?? 0.06))); changed(); }),
+        el("span", { style: css.dim, textContent: "brightness 0–0.5 (raise for JPEG noise; too high takes dark shadows)" })));
+      root.append(row("Reach", num(widget(canvas, "fill_reach")?.value ?? 24, 4, (v) => {
+        setWidget(canvas, "fill_reach", Math.min(256, Math.max(0, v ?? 24))); changed(); }),
+        el("span", { style: css.dim, textContent: "px the fill redraws into the picture around the black" })));
+    }
     if (mode !== "upscale" && canvas) {
-      root.append(el("div", { style: css.head, textContent: "Step 1 - Outpaint" }));
-      root.append(row("Aspect", select(ASPECTS, widget(canvas, "aspect")?.value, (v) => {
+      if (!fill) root.append(el("div", { style: css.head, textContent: "Step 1 - Outpaint" }));
+      if (!fill) root.append(row("Aspect", select(ASPECTS, widget(canvas, "aspect")?.value, (v) => {
         setWidget(canvas, "aspect", v); syncUpscaleAspect(t); changed(); render(last); }),
         el("span", { textContent: "Original at" }), select(ANCHORS, widget(canvas, "anchor")?.value, (v) => {
           setWidget(canvas, "anchor", v); changed(); render(last); })));
       const [srcW, srcH] = (last?.size ?? "1024x1024").split("x").map(Number);
       const rw = Number(widget(canvas, "resize_width")?.value ?? 0);
       const rh = Number(widget(canvas, "resize_height")?.value ?? 0);
-      const p = placedSize(srcW, srcH, widget(canvas, "aspect")?.value ?? "16:9", rw, rh);
-      root.append(row("Resize to",
+      const p = fill ? { w: 2 * FILL_FEATHER_MAX, h: 2 * FILL_FEATHER_MAX, W: 0, H: 0 }
+        : placedSize(srcW, srcH, widget(canvas, "aspect")?.value ?? "16:9", rw, rh);
+      if (!fill) root.append(row("Resize to",
         num(rw, 8, (v) => { setWidget(canvas, "resize_width", Math.max(0, v ?? 0)); changed(); render(last); }),
         el("span", { textContent: "×" }),
         num(rh, 8, (v) => { setWidget(canvas, "resize_height", Math.max(0, v ?? 0)); changed(); render(last); }),
@@ -731,7 +775,9 @@ function makePanel(t) {
         }
         return q;
       };
-      const describeBlend = (q) => `feather ${q.feather} px` + (q.repaint > 0
+      const describeBlend = (q) => fill
+        ? `fill eases out over ${q.feather} px` + (q.repaint > 0 ? ` · rest of picture redrawn ${Math.round(q.repaint * 100)}%` : "")
+        : `feather ${q.feather} px` + (q.repaint > 0
         ? ` (whole picture) · picture redrawn ${Math.round(q.repaint * 100)}%`
         : ` · picture kept${q.feather >= q.maxF ? " (only its centre)" : ""}`);
       const q0 = apply(b);
@@ -756,9 +802,9 @@ function makePanel(t) {
     // upscale
     const up = byType(t, "UpscaleSize");
     const s2 = step2(t);
-    if (mode !== "outpaint" && up && s2) {
+    if (hasStep2(mode) && up && s2) {
       root.append(el("div", { style: css.head, textContent: "Step 2 - Upscale (one SDXL pass)" }));
-      const autoLabel = mode === "upscale" ? "auto (picture's own shape)" : "auto (same as Step 1)";
+      const autoLabel = mode === "upscale" || isFill(mode) ? "auto (picture's own shape)" : "auto (same as Step 1)";
       const shapes = [UP_AUTO, FROM_IMAGE, ...ASPECTS];
       const shapeSel = select(shapes, upShape(t), (v) => {
         (t.host.properties ??= {}).imageRecallUpAspect = v;
@@ -785,8 +831,47 @@ function makePanel(t) {
     root.append(el("button", { textContent: "Reset to image", style: { ...css.input, alignSelf: "flex-start" },
       onclick: () => loadImageInto(t, image, { reset: true, force: true }) }));
 
+    restoreFocus(keep);
     requestAnimationFrame(() => fitHost());
   }
+
+  // Keyboard focus survives the rebuild that follows every edit, and Tab / Shift+Tab
+  // walk the panel's controls in order (wrapping) instead of escaping to the sidebars.
+  const FOCUSABLE = "input:not([type=hidden]):not([disabled]), select:not([disabled]), " +
+    "textarea:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex='-1'])";
+  const focusables = () => [...root.querySelectorAll(FOCUSABLE)].filter((e) => e.getClientRects().length);
+  let pendingFocus = null;
+  function focusState() {
+    const a = document.activeElement;
+    if (pendingFocus !== null) return { index: pendingFocus };
+    if (!a || !root.contains(a)) return null;
+    let sel = null;
+    try { sel = [a.selectionStart, a.selectionEnd]; } catch { /* not a text field */ }
+    return { index: focusables().indexOf(a), sel };
+  }
+  function restoreFocus(keep) {
+    if (!keep || keep.index < 0) return;
+    const list = focusables();
+    const e = list[Math.min(keep.index, list.length - 1)];
+    if (!e) return;
+    e.focus({ preventScroll: true });
+    if (keep.sel && keep.sel[0] !== null) try { e.setSelectionRange(...keep.sel); } catch { /* not a text field */ }
+  }
+  root.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Tab" || ev.ctrlKey || ev.altKey || ev.metaKey) return;
+    const list = focusables();
+    if (!list.length) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const i = list.indexOf(document.activeElement);
+    const n = list.length;
+    pendingFocus = i < 0 ? (ev.shiftKey ? n - 1 : 0) : (i + (ev.shiftKey ? n - 1 : 1)) % n;
+    document.activeElement?.blur?.(); // commits the field (its change may rebuild the panel)
+    restoreFocus({ index: pendingFocus });
+    if (document.activeElement?.select && /^(text|number|search)$/.test(document.activeElement.type ?? ""))
+      document.activeElement.select();
+    pendingFocus = null;
+  }, true);
 
   // thumbnails of every imported image; click = load, ✕ = remove from history, Ctrl+wheel = size
   function historySection(current) {
@@ -892,6 +977,19 @@ function attachPanel(node) {
   });
   if (w) w.serializeValue = () => undefined;
   if (node.size[0] < 480) node.setSize?.([480, node.size[1]]);
+  // Once per node: drop the old "wide shot" default prefix (now empty), also from the stored prompt.
+  node.properties ??= {};
+  if (!node.properties.imageRecallPrefixCleared) {
+    node.properties.imageRecallPrefixCleared = true;
+    if (String(widget(t.recall, "prompt_prefix")?.value ?? "").trim() === "wide shot") {
+      setWidget(t.recall, "prompt_prefix", "");
+      const s = readSettings(t);
+      if (typeof s.positive === "string" && s.positive.startsWith("wide shot")) {
+        s.positive = s.positive.slice("wide shot".length).replace(/^[\s,]+/, "");
+        writeSettings(t, s);
+      }
+    }
+  }
   const image = widget(t.recall, "image")?.value;
   if (image && image !== "example.png") {
     loadImageInto(t, image, { reset: !widget(t.recall, "settings")?.value, force: true, bump: false });

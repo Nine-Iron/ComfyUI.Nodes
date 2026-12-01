@@ -468,6 +468,28 @@ COND_KEYS = ("conditioning", "conditioning_1", "conditioning_2", "conditioning_t
 META_TEXT_KEYS = ("final_prompt", "generated_prompt")
 
 
+# Seeded text generators whose output is a pure function of their literal inputs:
+# class_type -> the inputs passed to run(). Re-running one gives the exact text the
+# image was made with (a "random" theme adds a whole phrase the template box lacks).
+REGEN_NODES = {"RandomPromptTemplate": ("theme", "template", "seed", "prefix", "suffix")}
+
+
+def _regenerate(node) -> str:
+    keys = REGEN_NODES.get(node.get("class_type"))
+    inputs = node.get("inputs") or {}
+    if not keys or any(is_link(inputs.get(k)) for k in keys):
+        return ""
+    try:
+        import nodes  # ComfyUI's registry; absent outside ComfyUI
+        cls = nodes.NODE_CLASS_MAPPINGS.get(node["class_type"])
+        if cls is None:
+            return ""
+        out = cls().run(**{k: unwrap(inputs[k]) for k in keys if k in inputs})[0]
+        return out if isinstance(out, str) else ""
+    except Exception:
+        return ""
+
+
 def _linked_text(prompt, value, depth=0):
     """A text input's value: literal, a generator's recorded output, or a primitive."""
     if not is_link(value):
@@ -485,6 +507,9 @@ def _linked_text(prompt, value, depth=0):
         if isinstance(meta.get(key), str):
             return meta[key]
     inputs = node.get("inputs") or {}
+    regen = _regenerate(node)
+    if regen:
+        return regen
     for key in ("text", "string", "value", "prompt", "populated_text", "wildcard_text", "template"):
         if key in inputs:
             got = _linked_text(prompt, inputs[key], depth + 1)

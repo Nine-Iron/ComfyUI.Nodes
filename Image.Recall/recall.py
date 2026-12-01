@@ -113,6 +113,45 @@ def _is_save(node: dict) -> bool:
     return "save" in ct and "images" in (node.get("inputs") or {})
 
 
+def from_workflow(workflow) -> dict:
+    """The settings an Image Recall node saved in the embedded UI workflow. Images saved
+    without the API graph ("essentials + workflow") carry their prompt only here."""
+    try:
+        wf = json.loads(workflow) if isinstance(workflow, str) else workflow
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(wf, dict):
+        return {}
+    groups = [wf.get("nodes") or []]
+    groups += [sg.get("nodes") or [] for sg in ((wf.get("definitions") or {}).get("subgraphs") or [])
+               if isinstance(sg, dict)]
+    for nodes in groups:
+        for n in nodes:
+            if not isinstance(n, dict) or n.get("type") != "ImageRecall":
+                continue
+            vals = n.get("widgets_values")
+            if not isinstance(vals, list):
+                continue
+            s = None
+            for v in vals:
+                if isinstance(v, str) and v.lstrip().startswith("{") and '"positive"' in v:
+                    try:
+                        s = json.loads(v)
+                    except ValueError:
+                        s = None
+                    if isinstance(s, dict):
+                        break
+            if not isinstance(s, dict):
+                continue
+            pos = s.get("positive") if isinstance(s.get("positive"), str) else ""
+            prefix = vals[4] if len(vals) > 4 and isinstance(vals[4], str) else ""
+            if prefix.strip() and pos.startswith(prefix.strip()):  # the run's prefix, not the image's prompt
+                pos = pos[len(prefix.strip()):].lstrip(" ,")
+            return {"positive": pos or None,
+                    "negative": s.get("negative") if isinstance(s.get("negative"), str) else None}
+    return {}
+
+
 def from_graph(prompt) -> dict:
     if isinstance(prompt, str):
         try:
@@ -268,6 +307,7 @@ def recall(info: dict) -> dict:
         ("Tagged essentials", lambda: from_essentials(info)),
         ("ComfyUI graph", lambda: from_graph(info.get("prompt"))),
         ("A1111 parameters", lambda: parse_parameters(info.get("parameters", ""))),
+        ("Image Recall workflow", lambda: from_workflow(info.get("workflow"))),
     )
     for name, read in layers:
         try:
