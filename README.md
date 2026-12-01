@@ -244,6 +244,13 @@ Each setting has a mode: **off** (leave it alone), **sweep** (step through the l
 
 `checkpoint_mode` / `checkpoints` drive `ckpt_name`; `diffusion_mode` / `diffusion_models` drive `unet_name` (off by default). For a workflow with only Load Diffusion Model, set `checkpoint_mode` to off and `diffusion_mode` to sweep.
 
+`random_loras` decides what a LoRA Sweep in the same workflow does while the checkpoints change:
+
+- **new each run** (default): every run picks new random LoRAs and strengths, so each checkpoint gets a different set.
+- **same for every checkpoint**: at the first run of a pass, LoRA Sweep picks its full set once: every LoRA set to **on**, plus random ones up to `max_loras`, with their random strengths. Every checkpoint in the pass then uses that same set, so the checkpoints are compared on the same LoRAs. LoRAs set to **sweep** still step through their strengths for each checkpoint. When the sweep starts over (after the last combination, **restart sweep**, or any changed setting), it picks a new set.
+
+The status line of each node shows which mode is on. LoRA Sweep shows the held set as *(held for every checkpoint)*, and Checkpoint Sweep says *(no LoRA Sweep)* if there is none.
+
 `*` respects Model Preview Popup's base filter: base models you have hidden there are not swept.
 
 Every new model is a full load, which takes a while on small machines such as a Jetson, and **random** may load a different model every run. Prefer **sweep** for checkpoints, and keep the list short, for example a few patterns rather than `*` across a large folder.
@@ -272,6 +279,8 @@ Drop an image anywhere in the ComfyUI window and get back what made it. The subg
 
    **Reset to image** reloads the image's own values.
 
+   The **Checkpoint** and **Add LoRA** boxes open ComfyUI's list menu: type to filter by name or path, then click or press Enter. Tab to a box and press Enter to open it from the keyboard.
+
    **Lock settings** (the checkbox on the Mode row) keeps every setting as it is when you import another image: only the picture changes. It is saved with the workflow. **Reset to image** still works while it's on.
 
    **History** lists every image you've imported as thumbnails, each with the settings it was last used with. Click a thumbnail to load it with those settings (with Lock on, only the picture changes). Hover a thumbnail and click its **✕** to remove it from the history; the file stays in `ComfyUI/input`. Ctrl+mouse wheel over the thumbnails resizes them. The history is saved in `ComfyUI/user/default/image_recall_history.json`. Different images dropped with the same file name are now saved side by side (`image (1).png`) instead of replacing each other.
@@ -282,6 +291,13 @@ Drop an image anywhere in the ComfyUI window and get back what made it. The subg
 | `outpaint` | Step 1: grow the picture to the chosen aspect at SDXL size (1344x768 for 16:9) | about 1 |
 | `outpaint + upscale` | Step 1, then Step 2 | about 3 |
 | `upscale` | Step 2 only, on the original: lanczos resize to the render size (1920x1088), one SDXL pass at denoise 0.3, tiled decode, crop to the exact size (1920x1080) | about 2 |
+| `fill black` | Step 1 on the picture itself: its black areas (bars, empty corners, gaps) are redrawn with the picture's own settings, at about 1 megapixel in the picture's own shape (1368x768 for 16:9) | about 1 |
+| `fill black + upscale` | that, then Step 2 over the whole picture, which also evens out grain and light at the seams | about 3 |
+
+**Fill black** settings (Step 1 in those modes):
+- **Black up to**: how dark counts as black, 0–0.5 on the brightest channel (default 0.06). Raise it to 0.1–0.15 for JPEGs, whose black is noisy. Too high also takes dark shadows. Specks and lines under about 8 px are never filled.
+- **Reach**: how many pixels the fill redraws into the picture around the black (default 24), so the seam is redrawn too.
+- **Blend**: how far past that the fill eases out (up to 128 px). Past 70 it also lightly redraws the rest of the picture.
 
 The parts the mode doesn't use don't run at all: the subgraph picks its path with lazy If/Else switches.
 
@@ -328,7 +344,7 @@ Take one image's recipe (checkpoint, LoRAs, prompt, seed, sampler) and apply it 
 | `prompt_override`, `negative_override` | | Replace the recalled prompt or negative when not empty. |
 | `subject` | | Main object of the picture (`cat`, or `cat, kitten`). Weighted down in the `outpaint_positive` output so the outpainted area doesn't repeat it. Empty = first part of the prompt (quality tags skipped); `none` = off. |
 | `subject_weight` | `0.4` | Subject weight in `outpaint_positive`: `0` removes it, `1` leaves the prompt as is. |
-| `mode` | `outpaint + upscale` | Sets the `do_outpaint` / `do_upscale` outputs, which pick the path in the subgraph. |
+| `mode` | `outpaint + upscale` | `outpaint`, `outpaint + upscale`, `upscale`, `fill black` or `fill black + upscale`. Sets the `do_outpaint` / `do_upscale` outputs, which pick the path in the subgraph. |
 | `settings` | | The panel's edits, as JSON. They override what the image recorded. Empty = use the image. |
 
 Outputs: `model`, `clip`, `vae` (LoRAs applied), `image`, `positive`, `negative`, `seed`, `steps`, `cfg`, `sampler_name`, `scheduler` (these wire straight into KSampler), `info`, `outpaint_positive`, `do_outpaint` and `do_upscale`.
@@ -347,6 +363,9 @@ When queued, it writes the resolved checkpoint, LoRAs and settings into its own 
 | `upscale_by` | `2.0` | Sets `final_width` / `final_height`: the canvas times this, trimmed to the exact ratio. |
 | `resize_width`, `resize_height` | `0` | Resize the original to this size before placing it. `0` = fit the canvas; with only one set, the other follows the image's ratio. Never larger than the canvas. |
 | `repaint_original` | `0.0` | How much of the original itself is redrawn: `0` = kept, `0.5` = like img2img at 0.5, `1` = replaced by the new scene. |
+| `fill_black` | `false` | Instead of outpainting: the canvas is the picture itself (about 1 megapixel, its own shape) and the mask is its black areas. `aspect`, `anchor` and resize are ignored. The panel turns it on for the `fill black` modes. |
+| `black_tolerance` | `0.06` | How dark counts as black (brightest channel at or below this). |
+| `fill_reach` | `24` | Pixels the mask reaches into the picture around the black areas (0–256). `feather` then eases it out further (up to 256). |
 
 Outputs `canvas` (the original scaled onto a gray canvas), `mask` (1 = generate), `width`, `height`, `final_width`, `final_height`.
 

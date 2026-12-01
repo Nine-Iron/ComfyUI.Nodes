@@ -28,7 +28,8 @@ from .graphinfo import model_stem
 log = logging.getLogger("ImageRecall")
 
 FROM_IMAGE = "(from image)"
-MODES = ["outpaint", "outpaint + upscale", "upscale"]
+MODES = ["outpaint", "outpaint + upscale", "upscale", "fill black", "fill black + upscale"]
+STEP2_MODES = ("outpaint + upscale", "upscale", "fill black + upscale")
 DEFAULTS = {"seed": 0, "steps": 25, "cfg": 6.0, "sampler": "euler", "scheduler": "normal"}
 
 
@@ -166,7 +167,7 @@ def effective(r, w):
     return {"ckpt": ckpt, "loras": loras, "notes": notes, "positive": positive, "negative": negative,
             "outpaint": outpaint, "seed": seed, "steps": steps, "cfg": cfg, "sampler": sampler,
             "scheduler": scheduler, "mode": mode,
-            "do_outpaint": mode != "upscale", "do_upscale": mode != "outpaint"}
+            "do_outpaint": mode != "upscale", "do_upscale": mode in STEP2_MODES}
 
 
 # --- main subject, weighted down for the outpainted area ------------------
@@ -286,8 +287,9 @@ class ImageRecall:
                                              "tooltip": "Subject weight in outpaint_positive. 0 removes it, "
                                                         "1 leaves the prompt as is."}),
                 "mode": (MODES, {"default": MODES[1],
-                                 "tooltip": "outpaint, outpaint + upscale, or upscale only. Sets do_outpaint "
-                                            "/ do_upscale, which pick the path in the subgraph."}),
+                                 "tooltip": "outpaint, outpaint + upscale, upscale only, or fill black (redraw the "
+                                            "picture's black areas; Outpaint Canvas fill_black on). Sets "
+                                            "do_outpaint / do_upscale, which pick the path in the subgraph."}),
                 "settings": ("STRING", {"default": "", "multiline": True,
                                         "tooltip": "Edits made on the settings panel (JSON). Empty = use "
                                                    "what the image recorded."}),
@@ -381,16 +383,73 @@ def outpaint_mask(L, feather, repaint=0.0):
         if x > 0:
             inner = torch.maximum(inner, ramp(xs).expand(h, w))
         if x + w < W:
-            inner = torch.maximum(inner, ramp(w - 1 - xs).expand(h, w))
+            inner = torch.maximum(inner, ramp(w - xs).expand(h, w))
         if y > 0:
             inner = torch.maximum(inner, ramp(ys).expand(h, w))
         if y + h < H:
-            inner = torch.maximum(inner, ramp(h - 1 - ys).expand(h, w))
+            inner = torch.maximum(inner, ramp(h - ys).expand(h, w))
     repaint = min(1.0, max(0.0, float(repaint)))
     if repaint > 0:
         inner = repaint + (1.0 - repaint) * inner
     mask[y:y + h, x:x + w] = inner
     return mask
+
+
+FILL_AREA = 1024 * 1024
+FILL_SPECK = 4  # black specks / lines thinner than 2x this are left alone (dark detail, not empty space)
+FILL_FEATHER_MAX = 256
+
+
+def fill_size(src_w, src_h):
+    """The picture's own shape at about 1 megapixel, on the 8 px grid."""
+    a = src_w / src_h
+    w = round8(math.sqrt(FILL_AREA * a))
+    return w, round8(w / a)
+
+
+def _dilate(m, r):
+    if r <= 0:
+        return m
+    k = 2 * r + 1  # square, done as a row pass then a column pass
+    m = torch.nn.functional.max_pool2d(m, (1, k), stride=1, padding=(0, r))
+    return torch.nn.functional.max_pool2d(m, (k, 1), stride=1, padding=(r, 0))
+
+
+def _blur(m, r):
+    """Separable box blur, twice (close to a gaussian), edges padded with their own value."""
+    if r <= 0:
+        return m
+    k = 2 * r + 1
+    for _ in range(2):
+        m = torch.nn.functional.avg_pool2d(torch.nn.functional.pad(m, (r, r, 0, 0), mode="replicate"),
+                                           (1, k), stride=1)
+        m = torch.nn.functional.avg_pool2d(torch.nn.functional.pad(m, (0, 0, r, r), mode="replicate"),
+                                           (k, 1), stride=1)
+    return m
+
+
+def black_mask(img, tolerance, reach, feather):
+    """img (B,H,W,3) -> (B,H,W) mask: 1 over black areas and `reach` px around them, easing
+    to 0 over `feather` px further out. Specks smaller than FILL_SPECK are ignored."""
+    black = (img[..., :3].amax(dim=-1) <= float(tolerance)).float().unsqueeze(1)
+    black = _dilate(1.0 - _dilate(1.0 - black, FILL_SPECK), FILL_SPECK)  # opening: drop small dark specks
+    core = _dilate(black, int(reach))
+    r = int(min(FILL_FEATHER_MAX, max(0, feather))) // 2
+    soft = _blur(_dilate(core, r), r) if r else core
+    return torch.maximum(core, soft).clamp(0, 1).squeeze(1)
+
+
+def fill_canvas(image, feather, upscale_by, repaint, tolerance, reach):
+    W, H = fill_size(image.shape[2], image.shape[1])
+    canvas = comfy.utils.common_upscale(image.movedim(-1, 1)[:, :3], W, H, "lanczos",
+                                        "disabled").movedim(1, -1).clamp(0, 1)
+    mask = black_mask(canvas, tolerance, reach, feather)
+    repaint = min(1.0, max(0.0, float(repaint)))
+    if repaint > 0:
+        mask = repaint + (1.0 - repaint) * mask
+    if mask.shape[0] > 1:  # one mask for the batch: black anywhere in any image
+        mask = mask.amax(dim=0, keepdim=True)
+    return (canvas, mask, W, H, round8(W * upscale_by), round8(H * upscale_by))
 
 
 class OutpaintCanvas:
@@ -423,9 +482,22 @@ class OutpaintCanvas:
             "repaint_original": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05,
                                            "tooltip": "How much of the original itself is redrawn: 0 = kept as is, "
                                                       "0.5 = like img2img at 0.5, 1 = replaced by the new scene."}),
+            "fill_black": ("BOOLEAN", {"default": False,
+                                       "tooltip": "Instead of outpainting: the canvas is the picture itself (about 1 "
+                                                  "megapixel, same shape) and the mask is its black areas. aspect, "
+                                                  "anchor and resize are ignored."}),
+            "black_tolerance": ("FLOAT", {"default": 0.06, "min": 0.0, "max": 0.5, "step": 0.01,
+                                          "tooltip": "How dark counts as black (brightest channel at or below this). "
+                                                     "Raise it for JPEG noise; too high also takes dark shadows."}),
+            "fill_reach": ("INT", {"default": 24, "min": 0, "max": 256, "step": 4,
+                                   "tooltip": "Pixels the fill reaches into the picture around the black areas, "
+                                              "so the seam is redrawn too."}),
         }}
 
-    def build(self, image, aspect, anchor, feather, upscale_by, resize_width=0, resize_height=0, repaint_original=0.0):
+    def build(self, image, aspect, anchor, feather, upscale_by, resize_width=0, resize_height=0, repaint_original=0.0,
+              fill_black=False, black_tolerance=0.06, fill_reach=24):
+        if fill_black:
+            return fill_canvas(image, feather, upscale_by, repaint_original, black_tolerance, fill_reach)
         L = layout(image.shape[2], image.shape[1], aspect, anchor, upscale_by, resize_width, resize_height)
         src = comfy.utils.common_upscale(image.movedim(-1, 1)[:, :3], L["w"], L["h"], "lanczos",
                                          "disabled").movedim(1, -1).clamp(0, 1)
