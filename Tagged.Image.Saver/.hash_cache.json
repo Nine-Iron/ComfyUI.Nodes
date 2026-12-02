@@ -58,5 +58,40 @@
   "size": 118193268,
   "mtime": 1794298729.8355155,
   "v3": "4d2492d33435f77ca53228b40572540a5861d21cfba27294bee48d0d2045adf6"
+ },
+ "/home/jetson/ComfyUI/models/checkpoints/sdxl1/dreamshaperXL_alpha2Xl10.safetensors": {
+  "size": 6938068556,
+  "mtime": 1793687185.5535212,
+  "v2": "0f1b80cfe81b9c3bde7fdcbf6898897b2811b27be1df684583c3d85cbc9b1fa4"
+ },
+ "/home/jetson/ComfyUI/models/checkpoints/sdxl1/RCXL_alpha1_1634.safetensors": {
+  "size": 6938043602,
+  "mtime": 1792222410.0748622,
+  "v2": "513a76b1fb6c1a2a47b8387e06eaff811cce6d6df20c8ad54f7e3ec2d78e6afd"
+ },
+ "/home/jetson/ComfyUI/models/loras/sdxl1/- SDXL - otclillsn_impossible_geo_V1.0.safetensors": {
+  "size": 228453276,
+  "mtime": 1794298533.7017787,
+  "v3": "b48cf451b5dabc5bb10b60d03b3af60e8c5dac5f2ded3d29fc2099a844c7c244"
+ },
+ "/home/jetson/ComfyUI/models/loras/sdxl1/Colorful_Crayons.safetensors": {
+  "size": 228467820,
+  "mtime": 1794298171.935401,
+  "v3": "c9f28979f3e83f11b47beb63f05854aecefca43d2938b8b5148b2790d106ee1d"
+ },
+ "/home/jetson/ComfyUI/models/checkpoints/sdxl1/HGHD_PLAYGROUND_XL_v1.0.safetensors": {
+  "size": 6939244890,
+  "mtime": 1792202939.309555,
+  "v2": "f71b64008eeaa1a948e721b294669066d093fd2d2f21d2f2468d9353d3d2fa9a"
+ },
+ "/home/jetson/ComfyUI/models/loras/sdxl1/Alien_Landscapes-000010.safetensors": {
+  "size": 228455268,
+  "mtime": 1794297984.5781946,
+  "v3": "7856a4502b9bfd8a21288ffa78d6210e69fa84cbcf90a4677f8f6331d0a04745"
+ },
+ "/home/jetson/ComfyUI/models/loras/sdxl1/Psychedelic.safetensors": {
+  "size": 228454124,
+  "mtime": 1794298707.8708704,
+  "v3": "4e5a0d224ec0abe07ff3cb988f2d9d03c6ac5c778d516a359d338a3397afb022"
  }
 }

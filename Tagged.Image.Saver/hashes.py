@@ -1,4 +1,4 @@
-"""Civitai-compatible model hashes, cached, plus a CLI that adds them to old PNGs.
+"""Civitai-compatible model hashes, cached, plus a CLI that writes Civitai-ready copies.
 
 Civitai links an image to a checkpoint/LoRA page only by hash, in the A1111
 'parameters' text:
@@ -8,6 +8,9 @@ Civitai links an image to a checkpoint/LoRA page only by hash, in the A1111
 
 No ComfyUI imports here, so the CLI runs with plain Python:
     python hashes.py --models /path/to/ComfyUI/models image.png [more.png ...]
+For each image it writes <image dir>/CivitAI-metas/stripped-<name>: same pixels, no
+workflow / prompt / other metadata, only a 'parameters' line with Steps, Model,
+Model hash and Lora hashes. The original PNG is left untouched.
 """
 import hashlib
 import json
@@ -98,7 +101,7 @@ def hash_fields(model_path, lora_paths):
     return out
 
 
-# --- CLI: add hashes to PNGs saved before this existed -------------------
+# --- CLI: write stripped, hash-only copies for Civitai ---------------------
 def _index_models(root):
     """stem -> path, for every model file under root."""
     found = {}
@@ -167,28 +170,49 @@ def params_from_fields(fields):
     return "\n".join(l for l in lines if l)
 
 
-def add_hashes_to_params(params, fields, index):
-    """Insert Model hash / Lora hashes into an A1111 settings line."""
-    lines = params.split("\n")
-    settings = lines[-1]
-    kv = dict(p.split(": ", 1) for p in settings.split(", ") if ": " in p)
-    if "Model hash" in settings or "Lora hashes" in params:
-        return None
-    extra = []
+def civitai_params(params, fields, index):
+    """Minimal A1111 settings line Civitai needs to link a post to model pages:
+    Steps (parser anchor), Model, Model hash, Lora hashes. No prompt, no negative.
+    Hashes already in params are reused; the rest are computed from --models.
+    Returns None when no hash could be found."""
+    import re
+    settings = params.split("\n")[-1]
+    lora_m = re.search(r'Lora hashes: "([^"]*)"', settings)
+    kv = dict(p.split(": ", 1) for p in re.sub(r'Lora hashes: "[^"]*"', "", settings).split(", ")
+              if ": " in p)
     model = kv.get("Model") or fields.get("Model")
-    if model and model in index:
-        extra.append(f"Model hash: {model_hash(index[model])}")
+    mhash = kv.get("Model hash")
+    if not mhash and model and model in index:
+        mhash = model_hash(index[model])
     loras = [l.split(":")[0].strip() for l in fields.get("Lora", "").split(",") if l.strip()]
-    lh = hash_fields(None, [(s, index.get(s)) for s in loras]).get("Lora hashes")
-    if lh:
-        extra.append(f"Lora hashes: {lh}")
-    missing = [s for s in ([model] if model else []) + loras if s not in index]
+    if lora_m:
+        lhash = '"' + lora_m.group(1) + '"'
+    else:
+        lhash = hash_fields(None, [(s, index.get(s)) for s in loras]).get("Lora hashes")
+    missing = [s for s in ([model] if model and not mhash else [])
+               + ([] if lora_m else loras) if s not in index]
     if missing:
         print("  not found under --models:", ", ".join(missing))
-    if not extra:
+    if not mhash and not lhash:
         return None
-    lines[-1] = settings + ", " + ", ".join(extra)
-    return "\n".join(lines)
+    steps = kv.get("Steps") or fields.get("Steps")
+    out = [("Steps", steps), ("Model", model), ("Model hash", mhash), ("Lora hashes", lhash)]
+    return ", ".join(f"{k}: {v}" for k, v in out if v)
+
+
+_DROP = (b"tEXt", b"iTXt", b"zTXt", b"eXIf", b"tIME")
+
+
+def strip_png(data, params):
+    """PNG bytes with every text/EXIF/time chunk removed and one 'parameters' chunk
+    added before IEND. Image chunks (IHDR, IDAT, PLTE, gAMA, iCCP, ...) are kept."""
+    out = [data[:8]]
+    for at, ctype, body, size in _chunks(data):
+        if ctype == b"IEND":
+            out.append(_text_chunk("parameters", params))
+        if ctype not in _DROP:
+            out.append(data[at:at + size])
+    return b"".join(out)
 
 
 def params_from_graph(graph_json, prompt_override=None):
@@ -209,17 +233,14 @@ def params_from_graph(graph_json, prompt_override=None):
 
 
 def fix_png(path, index, prompt_override=None):
+    """Write <dir>/CivitAI-metas/stripped-<name> holding only the Civitai linking data.
+    The original file is never modified."""
     data = open(path, "rb").read()
-    fields, params_at, iend_at = {}, None, None
+    fields = {}
     for at, ctype, body, size in _chunks(data):
-        if ctype == b"IEND":
-            iend_at = at
         kv = _read_text(ctype, body) if ctype in (b"tEXt", b"iTXt", b"zTXt") else None
-        if not kv:
-            continue
-        fields[kv[0]] = kv[1]
-        if kv[0] == "parameters":
-            params_at = (at, size)
+        if kv:
+            fields[kv[0]] = kv[1]
     params = fields.get("parameters")
     if params is None:
         params = params_from_fields(fields)
@@ -234,31 +255,31 @@ def fix_png(path, index, prompt_override=None):
                 built = pb.build_metadata(info, w, h, pos, neg)
                 fields.update(built)
                 params = built.get("parameters")
-                if not pos:
-                    print(f"{path}: positive prompt not in the graph; pass --prompt to add it")
         if params is None:
             print(f"{path}: no 'parameters' and no saver fields; text chunks found: "
                   f"{', '.join(fields) or 'none'} (saved by a node other than Tagged Image Saver?)")
             return
-    new = add_hashes_to_params(params, fields, index)
+    new = civitai_params(params, fields, index)
     if new is None:
-        print(f"{path}: nothing to add")
+        print(f"{path}: no model or LoRA hash found; nothing to link, no copy written")
         return
-    at, size = params_at if params_at else (iend_at, 0)   # no chunk yet: insert before IEND
-    tmp = path + ".tmp"
+    out_dir = os.path.join(os.path.dirname(os.path.abspath(path)), "CivitAI-metas")
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, "stripped-" + os.path.basename(path))
+    tmp = out + ".tmp"
     with open(tmp, "wb") as fh:
-        fh.write(data[:at] + _text_chunk("parameters", new) + data[at + size:])
-    os.replace(tmp, path)
-    print(f"{path}:\n  {new.splitlines()[-1]}")
+        fh.write(strip_png(data, new))
+    os.replace(tmp, out)
+    print(f"{path} -> {out}\n  {new}")
 
 
 if __name__ == "__main__":
     import argparse
-    ap = argparse.ArgumentParser(description="Add Civitai hashes to Tagged Image Saver PNGs.")
+    ap = argparse.ArgumentParser(description="Write stripped copies of PNGs to <dir>/CivitAI-metas/ with only the hashes Civitai needs to link posts to model pages.")
     ap.add_argument("--models", required=True, action="append",
                     help="ComfyUI models dir (repeatable); searched recursively")
-    ap.add_argument("--prompt", help="positive prompt to use when the PNG has only ComfyUI's graph "
-                                     "and the text can't be traced (applies to every PNG given)")
+    ap.add_argument("--prompt", help="positive prompt hint for PNGs that only carry ComfyUI's graph "
+                                     "(helps tracing; not written to the copy)")
     ap.add_argument("pngs", nargs="+")
     a = ap.parse_args()
     idx = {}
