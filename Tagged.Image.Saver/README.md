@@ -23,6 +23,9 @@ Put the `Tagged.Image.Saver` folder in `ComfyUI/custom_nodes/` (or symlink it th
 | `no_lora_text` | `nolora` | What `{loras}` becomes when nothing is active. |
 | `ignore_classes` | empty | Comma-separated class-name fragments to skip, e.g. `TagPicker,Sweep`. |
 | `metadata` | `essentials + workflow` | What goes into the PNG. See **Metadata** below. |
+| `model_panel` | off | Adds a black panel to the right of the saved image listing the checkpoint, LoRAs and VAE. See **Model panel** below. |
+| `panel_width` | 0 | Panel width in px. 0 = auto (35% of the image width, at least 320). |
+| `panel_font_size` | 0 | Panel font size in px. 0 = auto (image height / 40, at least 14). |
 
 Outputs: `images` (passthrough) and `path` (the resolved prefix). The resolved prefix also shows in the node's `last_saved` field after each run.
 
@@ -58,6 +61,31 @@ exiftool -csv -Model -Lora -Seed -r output/ > runs.csv
 - `essentials + workflow` (default): the fields above plus `Workflow`, so dragging the image into ComfyUI still loads the workflow.
 - `essentials`: the fields only. Smallest file. ComfyUI can't reload the workflow from the image.
 - `full (ComfyUI default)`: the fields plus ComfyUI's API graph and workflow. The positive text is stored as `Positive` here, because exiftool also shows ComfyUI's graph as `Prompt`.
+
+## Model panel
+
+With `model_panel` on, the saved PNG is wider. A black panel is added on the right that lists:
+
+```
+Checkpoint
+  copaxTimeless_xivSDXL
+LoRAs
+  Psychedelic  0.8
+  inkwash  0.65 / clip 0.5
+VAE
+  sdxl_vae
+```
+
+Only the file on disk gets the panel. The `images` output stays clean for downstream nodes, and the `Size` metadata field keeps the generated size. Long names wrap, and anything past the bottom of the panel is cut off with `…`.
+
+To add the panel to images that are already saved, run `panel.py`. It writes copies to `model-panel/` next to each file with all of the original's metadata kept, and never touches the originals:
+
+```
+python panel.py image.png [more.png ...]
+python panel.py --width 500 --font-size 22 ~/ComfyUI/output/*.png
+```
+
+It reads the models from the Tagged Image Saver fields, A1111 `parameters` (Civitai, Forge), or ComfyUI's graph (stock Save Image), whichever it finds first. Files with no model info are skipped with a message.
 
 ## How it finds things
 
