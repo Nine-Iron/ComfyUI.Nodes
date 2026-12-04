@@ -15,6 +15,7 @@ import folder_paths
 from comfy.cli_args import args
 from nodes import SaveImage
 
+from .panel import add_panel, panel_lines
 from .pathbuilder import DEFAULT_TEMPLATE, build_metadata, build_prefix, find_vae, prompt_texts_near
 
 log = logging.getLogger("TaggedImageSaver")
@@ -94,6 +95,20 @@ class TaggedImageSaver(SaveImage):
                                "readable with exiftool. + workflow: also the workflow, so dragging the "
                                "image into ComfyUI reloads it. full: ComfyUI's complete graph as well.",
                 }),
+                "model_panel": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Add a black panel to the right of the saved image listing the "
+                               "checkpoint, LoRAs (with strengths) and VAE. Only the saved file "
+                               "gets it; the images output stays clean.",
+                }),
+                "panel_width": ("INT", {
+                    "default": 0, "min": 0, "max": 2048,
+                    "tooltip": "Panel width in pixels. 0 = auto (35% of the image width, at least 320).",
+                }),
+                "panel_font_size": ("INT", {
+                    "default": 0, "min": 0, "max": 200,
+                    "tooltip": "Panel font size in pixels. 0 = auto (image height / 40, at least 14).",
+                }),
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -113,6 +128,7 @@ class TaggedImageSaver(SaveImage):
     def save_tagged(self, images, template, workflow_name, sampler_pick,
                     lora_name_max=40, no_lora_text="nolora", ignore_classes="",
                     metadata=METADATA_MODES[0],
+                    model_panel=False, panel_width=0, panel_font_size=0,
                     prompt=None, extra_pnginfo=None, unique_id=None):
         height, width = int(images[0].shape[0]), int(images[0].shape[1])
         info = None
@@ -128,25 +144,32 @@ class TaggedImageSaver(SaveImage):
             prefix = "ComfyUI"
 
         fields = None
+        vae = None
         if info is not None:
             try:
-                positive, negative = prompt_texts_near(prompt or {}, unique_id, info.get("anchor"))
                 vae = find_vae(prompt or {}, str(unique_id))
+                positive, negative = prompt_texts_near(prompt or {}, unique_id, info.get("anchor"))
                 fields = build_metadata(info, width, height, positive, negative, vae)
             except Exception:
                 log.exception("TaggedImageSaver: metadata build failed, saving full ComfyUI metadata")
 
+        panel = None
+        if model_panel:
+            fields_ = (info or {}).get("fields") or {}
+            panel = (panel_lines(fields_.get("model"), (info or {}).get("loras"), vae),
+                     panel_width, panel_font_size)
+
         if fields is None or metadata == METADATA_MODES[2]:
-            out = self.save_png(images, prefix, prompt, extra_pnginfo, fields, full=True)
+            out = self.save_png(images, prefix, prompt, extra_pnginfo, fields, full=True, panel=panel)
         else:
             workflow = extra_pnginfo if metadata == METADATA_MODES[0] else None
-            out = self.save_png(images, prefix, None, workflow, fields, full=False)
+            out = self.save_png(images, prefix, None, workflow, fields, full=False, panel=panel)
         ui = dict(out.get("ui", {}))
         ui["text"] = [prefix]
         return {"ui": ui, "result": (images, prefix)}
 
 
-    def save_png(self, images, prefix, prompt, extra_pnginfo, fields, full):
+    def save_png(self, images, prefix, prompt, extra_pnginfo, fields, full, panel=None):
         """SaveImage.save_images with our own text chunks. In full mode ComfyUI's
         'prompt' graph is kept, so the positive text goes under 'Positive' instead
         (exiftool shows the 'prompt' chunk as Prompt too)."""
@@ -156,6 +179,11 @@ class TaggedImageSaver(SaveImage):
         results = []
         for batch_number, image in enumerate(images):
             img = Image.fromarray(np.clip(255.0 * image.cpu().numpy(), 0, 255).astype(np.uint8))
+            if panel is not None:
+                try:
+                    img = add_panel(img, *panel)
+                except Exception:
+                    log.exception("TaggedImageSaver: model panel failed, saving without it")
             png = None
             if not args.disable_metadata:
                 png = PngInfo()
