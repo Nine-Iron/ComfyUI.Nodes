@@ -9,6 +9,7 @@ Small tools for working with models and prompts in [ComfyUI](https://github.com/
 | [`Model.Preview.Popup/`](#model-preview-popup) | Frontend extension (no nodes) | Shows a large preview popup when you hover a model in the Model Library sidebar, with the prompt and settings each preview was made with, and lets you hide base models you don't use. |
 | [`Checkpoint.Sweep/`, `Sampler.Sweep/`, `Lora.Sweep/`](#sweeps) | Custom nodes | Change the checkpoint, sampler settings or LoRA strengths on every run of a batch, through every combination or at random. |
 | [`Image.Recall/`](#image-recall) | Custom nodes + subgraph | Drop an image anywhere: a subgraph reloads the checkpoint, LoRAs, prompts and settings it was made with, lists them for editing, and outpaints, upscales, or both. |
+| [`Krea2.Depth/`](#krea2-depth) | Custom node | Runs the Krea-2 depth ControlNet-LoRA on ComfyUI's built-in Krea-2, so a generation follows the 3D layout of an image you give it. |
 | [`moFlo/`](#moflo) | Command-line tool (Go) | Downloads the models you have liked on Civitai, with preview images, skipping anything you already have. |
 
 Each one works on its own, and they work well together: moFlo saves previews, their generation settings, and base-model tags in the layout Model Preview Popup reads, and LoRA Tag Picker reads the tags inside the LoRAs it downloads.
@@ -22,6 +23,7 @@ Each one works on its own, and they work well together: moFlo saves previews, th
 - [Model Preview Popup](#model-preview-popup)
 - [Sweeps](#sweeps)
 - [Image Recall](#image-recall)
+- [Krea2 Depth](#krea2-depth)
 - [moFlo](#moflo)
 - [HTTP routes](#http-routes)
 - [Troubleshooting](#troubleshooting)
@@ -45,6 +47,7 @@ cp -r Prompt.Generator    ~/ComfyUI/custom_nodes/
 cp -r Model.Preview.Popup ~/ComfyUI/custom_nodes/
 cp -r Checkpoint.Sweep Sampler.Sweep Lora.Sweep ~/ComfyUI/custom_nodes/
 cp -r Image.Recall Tagged.Image.Saver Lora.Tag.Picker ~/ComfyUI/custom_nodes/   # the Image Recall subgraph uses all three
+cp -r Krea2.Depth         ~/ComfyUI/custom_nodes/
 ```
 
 To pick up updates with a `git pull`, symlink instead of copying:
@@ -378,9 +381,48 @@ Outputs `canvas` (the original scaled onto a gray canvas), `mask` (1 = generate)
 
 Outputs: `render_width` and `render_height` (rounded up to 64; 1920x1088 for 16:9) for the upscale pass, and `width` and `height` (the exact ratio, 1920x1080) to crop to afterwards.
 
+## Krea2 Depth
+
+One node, **Krea2 Depth Apply**, that runs the [Krea-2 depth ControlNet-LoRA](https://huggingface.co/Patil/Krea-2-depth-controlnet) on ComfyUI's built-in Krea-2 support. Give it a depth map and a prompt: the image follows the depth map's 3D layout, with whatever content and style the prompt asks for. It works on Krea-2 Raw and Turbo (the LoRA was trained on Raw).
+
+The LoRA can't go through a normal LoRA loader. Its key names aren't ones ComfyUI recognizes, so a LoRA loader applies nothing, and it needs the depth latent fed into the model next to the image latent at every step, which ComfyUI's Krea-2 doesn't do on its own. The node takes care of both on a copy of the model; the model you pass in is left unchanged.
+
+### Setup
+
+1. Download `depth-control-lora.safetensors` (862 MB) into your LoRA folder, for example `models/loras/krea2/`:
+   ```sh
+   hf download Patil/Krea-2-depth-controlnet depth-control-lora.safetensors --local-dir ~/ComfyUI/models/loras/krea2
+   ```
+2. For the depth map, [comfyui_controlnet_aux](https://github.com/Fannovel16/comfyui_controlnet_aux)'s **Depth Anything V2 - Relative** is what the LoRA was trained with. Any depth map with near = white works.
+
+### Use
+
+```
+Load Image -> (resize to the generation size) -> Depth Anything V2 -+
+UNETLoader (Krea-2) ------------------------------------------------+-> Krea2 Depth Apply -> KSampler
+VAELoader (qwen_image_vae) -----------------------------------------+
+```
+
+| input | notes |
+| --- | --- |
+| `model` | A Krea-2 model (Raw or Turbo, any fp8/int8/bf16 file). Other models are refused. |
+| `vae` | The Krea-2 VAE (`qwen_image_vae`), used to encode the depth map. |
+| `depth_image` | The depth map, the same size as the latent you generate. A different size is resized to fit (center crop), with a warning in the console. |
+| `lora_name` | The depth LoRA. Files with "depth" in the name are listed first. |
+| `strength` | 1.0 by default. Lower follows the depth map more loosely, higher more tightly at some cost in quality. |
+| `mask` | Optional. Limits the depth map to the white area; elsewhere the model gets no depth information and draws freely. Soft edges blend. |
+
+Sample as usual: Turbo at 8 steps, cfg 1, euler/simple; Raw at 28+ steps with real CFG. `Krea2.Depth/example_workflow_api.json` is a complete Turbo workflow (API format: queue it through the API, or drag it onto the canvas).
+
+With a mask, the area outside it comes out as a normal image, not a flat wall. The LoRA still changes the overall look a little (in tests, darker and more contrasty than the plain model), since its weights apply to the whole image. To keep part of an existing image exactly as it is, use ordinary inpainting instead (VAE Encode the image, Set Latent Noise Mask) together with this node.
+
+Best inputs are photos and renders with real perspective. Flat illustrations give an almost uniform depth map, so the control has little to work with. Use one Krea2 Depth Apply per model; a second one on the same model is refused.
+
 ## moFlo
 
 A command-line tool that downloads the models you have liked on Civitai into your ComfyUI models folder, without ever fetching one you already have. It also saves preview images in the layout Model Preview Popup reads, can tag file names with their base model, and can identify model files you got elsewhere.
+
+Every version you liked (thumbs-up) is downloaded, each one as its own file. When Civitai shows no like on any single version of a liked model, only its newest version per base model is downloaded. "Newest" goes by version id, not by the order the creator lists versions in.
 
 moFlo was called civitai-likes. Its first run carries everything over: the config (`~/.config/civitai-likes/config.json`, or the older `config` file beside it) is imported into `~/.config/moflo/config.json`, and the state file `<models>/.civitai-likes.json` is moved to `<models>/.moflo.json`. Model Preview Popup reads either state file, so nothing breaks in between. The API token stays where it was (`CIVITAI_TOKEN` or `~/.config/civitai/token`).
 
@@ -423,6 +465,8 @@ moflo -rename-only       # only rename, no downloads or previews
 moflo -rename-only -local          # also rename files that are not liked models, looked up by checksum
 moflo -rename-only -local -guess   # and tag the ones Civitai does not know from their metadata
 moflo -tag folder -rename-only     # switch to loras/flux1_dev/x.safetensors style
+moflo -restore-names -n  # list model files moFlo renamed, with the name each had before
+moflo -restore-names     # give them that name back (previews and info files too)
 moflo -latest            # also fetch the newest version when you hold an older one
 moflo -checksum          # checksum every model file now (slow, once)
 moflo -ea                # only retry early access versions refused before
@@ -436,12 +480,13 @@ Start with `-n` to see the plan before anything is written. Ctrl+C stops cleanly
 | `-models` | `~/ComfyUI/models` | ComfyUI models folder |
 | `-base` | from the config | Base models to handle this run (downloads, renames, previews), comma separated, as tags (`flux1_dev`) or Civitai names (`"Flux.1 D"`); `all` handles every base. Without it, the config's choice applies. |
 | `-tag` | `front` | Where the base model tag goes in file names; see [File names](#file-names). |
-| `-name` | `auto` | What downloaded files are called: `auto`, `civitai` or `model`; see [File names](#file-names). |
+| `-name` | `civitai` | What downloaded files are called: `civitai`, `auto` or `model`; see [File names](#file-names). |
 | `-previews` | `1` | Preview images to keep per model file (`0` for none) |
 | `-previews-only` | off | Only fetch missing previews for liked models already on disk |
 | `-preview-info` | off | Also save generation settings for preview pictures already on disk that have none; see [Previews](#what-it-does) |
-| `-rename` | off | Also rename files you already have to the tagged form |
-| `-rename-only` | off | Only rename; no downloads, no previews |
+| `-rename` | off | Also rename files you already have to the tagged form. This run only: never saved by `-set-conf`, and dropped from the config file if it is there |
+| `-rename-only` | off | Only rename; no downloads, no previews. This run only, like `-rename` |
+| `-restore-names` | off | Give model files moFlo renamed the name they had before, in the folder they are in now; see [Getting old names back](#getting-old-names-back) |
 | `-local` | off | Also look up model files that are not liked models on Civitai by checksum, so they get tagged and previewed too |
 | `-guess` | off | Tag model files Civitai does not know from the base model their own metadata names |
 | `-latest` | off | Fetch the newest version even when an older one is on disk |
@@ -521,7 +566,7 @@ The file looks like this (the `help` section, written by the tool, explains ever
 | `bases.<base>.download` | `true` / `false` (`null`: not chosen yet, asked about) | Your answer to the numbered list |
 | `bases.<base>.previews`, `.latest` | A number / `true` or `false` for this base only; `null` uses the setting. A `-previews` or `-latest` flag on the command line wins. | |
 | `bases.<base>.models.<id>.download` | `false` keeps this liked model from being downloaded for this base | `true` for a model met for the first time |
-| `bases.<base>.models.<id>` other fields | | Name, type, status, version, file, date of the last change |
+| `bases.<base>.models.<id>` other fields | | Name, type, status, version, file, date of the last change (for the newest version); `versions`: name, status and file of each version handled, by version id |
 
 Models are keyed by their Civitai model id, and listed under every base model they have a version for, including base models you do not download, so you can switch one off before turning its base on. To get one LoRA for one base model only, set `"download": false` on it under the others. Upscalers and other models with no base model are under `none`. A model you unlike is kept and marked `no longer liked`.
 
@@ -533,11 +578,17 @@ The tool only ever rewrites its own parts. If you edit the file while a run is g
 
 | `-name` | Result |
 | --- | --- |
+| `civitai` | Civitai's file name, always. The default. |
 | `auto` | Civitai's file name, unless it says nothing or another liked model uses the same one. Then the model's name and version: `World of Filaments (V2 "Glass")` becomes `World_of_Filaments_V2_Glass.safetensors`. A name says nothing when it is a trainer's or ComfyUI's default (`ComfyUI1`, `ComfyUI 1`, `lora`, `last`, `pytorch_lora_weights`), a UUID, a number, a base model's name (`sdxl`), or when what is left once counters, versions and base model words are taken off is five letters or fewer (`tst_01`, `kids4`, `trip4`). |
-| `civitai` | Civitai's file name, always. |
 | `model` | The model's name and version, always. |
 
 Built names start from the model's name without the base model list at its end (see [Model names](#model-names)), then keep letters of any script, digits, `-` and `.`; spaces and other characters become single underscores, apostrophes, brackets, quotes and emoji are dropped, and names are cut at 120 characters. Files you already have are found under either name. With `-rename` they are renamed to the new one, previews included; the plan says why. Model files that are not liked models but that Civitai knows by their checksum (`-local`, or found by an earlier `-local` run) are named the same way; for those found before this version, the name is built from the model name alone. Saved ComfyUI workflows refer to LoRAs and checkpoints by file name, so `-name model -rename` on a big collection breaks those workflows; `auto` only touches names that were useless anyway.
+
+Renaming files you already have never happens unless `-rename` or `-rename-only` is typed on that run: they cannot be made defaults, because ComfyUI workflows, saved images and other programs refer to model files by name. moFlo does not need a file's name to know it: every file is matched by name, then size and checksum, and `.moflo.json` keeps its Civitai model, version and file ids, so the config lists the models by their Civitai names and Model Preview Popup shows those names, whatever the files are called.
+
+#### Getting old names back
+
+Every rename is recorded in `.moflo.json` (`renamedFrom`), and `moflo -restore-names` puts the first name back, in the folder the file is in now, with its previews and info files; the config's `file` entries follow. For files renamed before moFlo recorded that, the old name is read from what other programs kept under it and that still matches the file exactly: rgthree's `.rgthree-info.json` (same checksum) and Model Preview Popup's cache (same modified time of the file or its preview pictures, which a rename keeps). Only files renamed after they were written are considered. `-n` lists what would change and which names saved workflows use; a file with two different old names on record is left alone.
 
 **The base model tag.**
 

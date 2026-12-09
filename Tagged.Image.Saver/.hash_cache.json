@@ -28,5 +28,30 @@
   "size": 228587784,
   "mtime": 1795996731.8612533,
   "v3": "b9daeddb5d54acf618cb173925617f7779013cd5a873982d3887fc6eecc9b607"
+ },
+ "/home/jetson/ComfyUI/models/loras/krea2/fedor_bypass.safetensors": {
+  "size": 1040,
+  "mtime": 1794980180.6990333,
+  "v3": "beed6a307ad0c463249f14ae456e94c0df41d86d73881839bd12bc99ecbe485f"
+ },
+ "/home/jetson/ComfyUI/models/loras/krea2/krea2filterbypass3.safetensors": {
+  "size": 160,
+  "mtime": 1794977830.2371097,
+  "v3": "acccec55d24b8c79ca9d0b70c3f788c57fe477da5d464e8fde39d2c7f254dee9"
+ },
+ "/home/jetson/ComfyUI/models/loras/krea2/MysticXXX_KREA2_v3.safetensors": {
+  "size": 228587304,
+  "mtime": 1794297763.9723048,
+  "v3": "8302aba28440f1ab4aad0c253bbc1017a7a9d3fea241f010c01f21c0e82c17ae"
+ },
+ "/home/jetson/ComfyUI/models/loras/krea2/BeMyHero_-_NoelleX_epoch_9.safetensors": {
+  "size": 228588904,
+  "mtime": 1794361270.3094652,
+  "v3": "0ffffb7bad573299da88a4a11dea7f0e5da943187a1fb7aa51d83c35779527ed"
+ },
+ "/home/jetson/ComfyUI/models/loras/krea2/refusal_reduction_v2_krea2_64_bf16.safetensors": {
+  "size": 469423778,
+  "mtime": 1794332353.615146,
+  "v3": "9ba14a7f6f669ceafa5f9dcee9f69079e3e705f24742cdd929d779dbef5bfce1"
  }
 }
