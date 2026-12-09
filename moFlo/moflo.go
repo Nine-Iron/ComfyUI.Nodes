@@ -53,6 +53,8 @@
 //	moflo -rename-only       only that: rename, no downloads or previews
 //	moflo -rename-only -local   also files that are not liked models, looked up by checksum
 //	moflo -rename-only -local -guess   and tag the ones Civitai does not know from their metadata
+//	moflo -restore-names -n  list files moFlo renamed and the name each had before
+//	moflo -restore-names     give them that name back (renames are never a saved default)
 //	moflo -previews 4        keep up to 4 preview images per model to choose from
 //	moflo -previews-only -preview-info   save generation settings for previews already on disk
 //	moflo -checksum          checksum model files with none on record (slow, once per file)
@@ -99,7 +101,7 @@ import (
 )
 
 const (
-	version       = "2026.10.30-2" // bumped with every build handed out
+	version       = "2026.12.05-1" // bumped with every build handed out
 	userAgent     = "moflo/" + version
 	sizeSlack     = 1024             // bytes; the API reports sizes in KB
 	stallTimeout  = 2 * time.Minute  // abort a download that stops sending data
@@ -181,6 +183,9 @@ type apiModel struct {
 	Creator       struct {
 		Username string `json:"username"`
 	} `json:"creator"`
+	// likedVers: ModelVersions are the versions the account liked one by one
+	// (likedVersions), so every one of them is downloaded, not only the newest.
+	likedVers bool
 }
 
 type apiPage struct {
@@ -334,6 +339,7 @@ func (c *client) likedModels(ctx context.Context, limit int) ([]apiModel, error)
 	extra, err := c.pageModels(ctx, q, limit)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "warning: could not list early access versions:", err)
+		newestFirst(models)
 		c.realNames(ctx, models)
 		return models, nil
 	}
@@ -355,21 +361,25 @@ func (c *client) likedModels(ctx context.Context, limit int) ([]apiModel, error)
 		for _, v := range models[i].ModelVersions {
 			have[v.ID] = true
 		}
-		added := false
 		for _, v := range m.ModelVersions {
 			if !have[v.ID] {
 				models[i].ModelVersions = append(models[i].ModelVersions, v)
-				added = true
 			}
 		}
-		if added { // keep newest first; version ids only ever grow
-			sort.SliceStable(models[i].ModelVersions, func(a, b int) bool {
-				return models[i].ModelVersions[a].ID > models[i].ModelVersions[b].ID
-			})
-		}
 	}
+	newestFirst(models)
 	c.realNames(ctx, models)
 	return models, nil
+}
+
+// newestFirst orders each model's versions newest first. Civitai lists them
+// in the creator's display order, which can put an old version first;
+// version ids only ever grow.
+func newestFirst(models []apiModel) {
+	for i := range models {
+		vs := models[i].ModelVersions
+		sort.SliceStable(vs, func(a, b int) bool { return vs[a].ID > vs[b].ID })
+	}
 }
 
 // placeholder says whether Civitai's API gave a made-up name for a file
@@ -455,7 +465,7 @@ func (c *client) likedVersions(ctx context.Context, models []apiModel) {
 			unsure = append(unsure, m.Name)
 			continue
 		}
-		m.ModelVersions = keep
+		m.ModelVersions, m.likedVers = keep, true
 	}
 	if len(unsure) > 0 {
 		fmt.Fprintf(os.Stderr, "note: no liked version found for %d model(s), so their newest versions are used: %s\n",
@@ -661,6 +671,9 @@ type fileState struct {
 	ModelID      int64 `json:"modelId,omitempty"`
 	FileID       int64 `json:"fileId,omitempty"`
 	NotOnCivitai bool  `json:"notOnCivitai,omitempty"`
+	// RenamedFrom: the paths it had before moFlo renamed it, oldest first
+	// (-restore-names puts the first name back).
+	RenamedFrom []string `json:"renamedFrom,omitempty"`
 }
 
 // setBase notes which base model a file is for (read by the preview popup).
@@ -1883,7 +1896,7 @@ func baseTag(name string) string {
 //	auto     Civitai's name, unless it says nothing (ComfyUI1, lora, a UUID...)
 //	         or another liked model uses the same one: then the built name
 var nameModes = []string{"auto", "civitai", "model"}
-var nameMode = "auto"
+var nameMode = "civitai"
 
 var genericStems = map[string]bool{"comfyui": true, "lora": true, "loras": true, "model": true, "models": true,
 	"pytorch_lora_weights": true, "lora_weights": true, "adapter_model": true, "diffusion_pytorch_model": true,
@@ -2066,17 +2079,23 @@ func cleanName(parts ...string) string {
 	return s
 }
 
-// sharedNames counts, per lower-case Civitai file name, the liked models using it.
+// sharedNames counts, per lower-case Civitai file name, the liked models using
+// it. Each version of a model whose versions were liked one by one counts on
+// its own, since every one of them is downloaded.
 func sharedNames(models []apiModel) map[string]int {
-	ids := map[string]map[int64]bool{}
+	ids := map[string]map[string]bool{}
 	for _, m := range models {
 		for _, v := range m.ModelVersions {
 			if f, ok := modelFile(v); ok {
 				k := strings.ToLower(f.Name)
 				if ids[k] == nil {
-					ids[k] = map[int64]bool{}
+					ids[k] = map[string]bool{}
 				}
-				ids[k][m.ID] = true
+				who := strconv.FormatInt(m.ID, 10)
+				if m.likedVers {
+					who += "@" + strconv.FormatInt(v.ID, 10)
+				}
+				ids[k][who] = true
 			}
 		}
 	}
@@ -2107,7 +2126,7 @@ func saveName(m apiModel, v apiVersion, f apiFile, shared map[string]int) (strin
 		case genericName(f.Name):
 			why = fmt.Sprintf("Civitai's file name %q says nothing about it", f.Name)
 		case shared[strings.ToLower(f.Name)] > 1:
-			why = fmt.Sprintf("Civitai's file name %q is used by %d liked models", f.Name, shared[strings.ToLower(f.Name)])
+			why = fmt.Sprintf("Civitai's file name %q is used by %d liked models or versions", f.Name, shared[strings.ToLower(f.Name)])
 		default:
 			return f.Name, ""
 		}
@@ -2568,6 +2587,7 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 		}
 		have := func(l localFile, cd candidate, how string, i int) item {
 			it.status, it.found = stHave, l.path
+			it.ver, it.file = cd.ver, cd.file // the version on disk, not the newest: its ids get recorded
 			it.images = previewImages(cd.ver, cands)
 			it.note = idx.rel(l.path) + how
 			if i > 0 {
@@ -2734,12 +2754,23 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 				continue
 			}
 			res.matched[tag] = true
-			it := evaluate(m, dir, groups[tag])
-			if it.status == stGet && opt.blocked[modelKey(tag, m.ID)] {
-				it.status, it.dest = stSkip, ""
-				it.note = "not downloaded: \"download\" is false for it in the config"
+			// Versions liked one by one are each wanted; otherwise the
+			// versions are alternatives and the newest is the one wanted.
+			sets := [][]candidate{groups[tag]}
+			if m.likedVers {
+				sets = sets[:0]
+				for _, cd := range groups[tag] {
+					sets = append(sets, []candidate{cd})
+				}
 			}
-			res.items = append(res.items, it)
+			for _, set := range sets {
+				it := evaluate(m, dir, set)
+				if it.status == stGet && opt.blocked[modelKey(tag, m.ID)] {
+					it.status, it.dest = stSkip, ""
+					it.note = "not downloaded: \"download\" is false for it in the config"
+				}
+				res.items = append(res.items, it)
+			}
 		}
 	}
 	settle(res, st, idx, opt, 0)
@@ -3500,6 +3531,15 @@ type confModel struct {
 	Version  string `json:"version,omitempty"`
 	File     string `json:"file,omitempty"`
 	Updated  string `json:"updated,omitempty"`
+	// Versions: every version of it handled this run, by version id; the
+	// fields above are for the newest of them.
+	Versions map[string]*confVersion `json:"versions,omitempty"`
+}
+
+type confVersion struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	File   string `json:"file,omitempty"`
 }
 
 type confBase struct {
@@ -3524,6 +3564,11 @@ type config struct {
 
 // Flags that are not settings: they steer the config itself.
 var notSettings = map[string]bool{"config": true, "print-config": true, "set-conf": true, "reconfig": true, "base": true, "version": true, "checksum-only": true}
+
+// Flags that only count on the run they are typed on: they rename files that
+// ComfyUI workflows and other programs refer to by name, so they are never a
+// default. One found in the config file is dropped from it.
+var cliOnly = map[string]bool{"rename": true, "rename-only": true, "restore-names": true}
 
 var configAbout = []string{
 	"moFlo config. Flags on the command line win for that run; add -set-conf to save them here.",
@@ -3710,6 +3755,13 @@ func (c *config) applySettings(onCLI map[string]bool) error {
 		if v == nil {
 			continue // null: the built-in default
 		}
+		if cliOnly[k] {
+			if v == true {
+				fmt.Fprintf(os.Stderr, "note: %q in %s is ignored and removed: files are only renamed when -%s is typed on that run\n", k, c.path, k)
+			}
+			delete(c.Settings, k)
+			continue
+		}
 		if notSettings[k] {
 			return fmt.Errorf("config %s: %q is not a setting (it only works on the command line)", c.path, k)
 		}
@@ -3736,7 +3788,7 @@ func (c *config) applySettings(onCLI map[string]bool) error {
 func (c *config) setFromCLI(onCLI map[string]bool) []string {
 	var saved []string
 	flag.Visit(func(f *flag.Flag) { // flag.Visit also sees what the config set: only take the command line's
-		if !onCLI[f.Name] || notSettings[f.Name] || f.Name == "n" {
+		if !onCLI[f.Name] || notSettings[f.Name] || cliOnly[f.Name] || f.Name == "n" {
 			return
 		}
 		c.Settings[f.Name] = f.Value.(flag.Getter).Get()
@@ -3750,7 +3802,8 @@ func (c *config) fill() {
 	c.About = configAbout
 	c.Help = map[string]string{}
 	flag.VisitAll(func(f *flag.Flag) {
-		if notSettings[f.Name] {
+		if notSettings[f.Name] || cliOnly[f.Name] {
+			delete(c.Settings, f.Name)
 			return
 		}
 		c.Help[f.Name] = strings.Join(strings.Fields(f.Usage), " ")
@@ -4099,6 +4152,26 @@ func (c *config) note(it item, status, file string) {
 		b.Models[id] = m
 	}
 	m.Name, m.Type = it.model.Name, it.model.Type
+	if it.ver.ID != 0 {
+		if m.Versions == nil {
+			m.Versions = map[string]*confVersion{}
+		}
+		vid := strconv.FormatInt(it.ver.ID, 10)
+		v := m.Versions[vid]
+		if v == nil {
+			v = &confVersion{}
+			m.Versions[vid] = v
+		}
+		v.Name, v.Status = it.ver.Name, status
+		if file != "" {
+			v.File = file
+		}
+		for k := range m.Versions {
+			if id, _ := strconv.ParseInt(k, 10, 64); id > it.ver.ID {
+				return // an older version: the fields above are the newest's
+			}
+		}
+	}
 	if it.ver.Name != "" {
 		m.Version = it.ver.Name
 	}
@@ -4134,7 +4207,16 @@ func statusOf(it item) string {
 // noteAll records the plan for every liked model, and marks the models met
 // before that are no longer liked.
 func (c *config) noteAll(items []item, models []apiModel, idx *index) {
+	fresh := map[string]bool{} // models whose version list is started over this run
 	for _, it := range items {
+		if key := modelKey(it.tag, it.model.ID); !fresh[key] && !it.local && it.model.ID != 0 {
+			fresh[key] = true
+			if b := c.Bases[baseKey(it.tag)]; b != nil {
+				if m := b.Models[strconv.FormatInt(it.model.ID, 10)]; m != nil {
+					m.Versions = nil
+				}
+			}
+		}
 		file := ""
 		if it.status == stHave {
 			file = idx.rel(it.found)
@@ -4193,7 +4275,10 @@ func run() int {
 	yes := flag.Bool("yes", false, "go ahead without asking")
 	baseSpec := flag.String("base", "all", "base models to handle (download, rename, preview), comma separated, as tags\n"+
 		"(flux1_dev) or Civitai names (\"Flux.1 D\"); \"all\" (the default) handles every base")
-	rename := flag.Bool("rename", false, "rename files you already have so their names start with the base model tag")
+	rename := flag.Bool("rename", false, "rename files you already have to the -tag / -name form (this run only; never\n"+
+		"saved as a default, since workflows and other programs refer to files by name)")
+	restoreNames := flag.Bool("restore-names", false, "give model files moFlo renamed back Civitai's file name, in the folder they are\n"+
+		"in now (with their previews and info files); -n lists them. Nothing else is done")
 	previews := flag.Int("previews", 1, "preview images to keep per model file; the first is the one ComfyUI shows,\n"+
 		"extras are saved as <name>.preview-2.jpg and so on for you to choose from (0 = none)")
 	renameOnly := flag.Bool("rename-only", false, "only rename model files you already have to the tagged form (liked models of any\n"+
@@ -4223,10 +4308,10 @@ func run() int {
 	stateOpt := flag.String("state", "", "state file (default <models>/.moflo.json)")
 	tokenFile := flag.String("token-file", filepath.Join(home, ".config", "civitai", "token"), "file holding the API token")
 	apiBase := flag.String("api", "https://civitai.com", "Civitai base URL")
-	nameFlag := flag.String("name", "auto", "what downloaded model files are called:\n"+
+	nameFlag := flag.String("name", "civitai", "what downloaded model files are called:\n"+
+		"  civitai  Civitai's file name, always (the default)\n"+
 		"  auto     Civitai's file name, unless it says nothing (ComfyUI1, lora, a UUID, a number)\n"+
 		"           or another liked model uses it too: then the model's name and version\n"+
-		"  civitai  Civitai's file name, always\n"+
 		"  model    the model's name and version, always (with -rename, files you have are\n"+
 		"           renamed too; saved ComfyUI workflows refer to files by name)")
 	tagFlag := flag.String("tag", "front", "where the base model tag goes in file names:\n"+
@@ -4420,6 +4505,9 @@ func run() int {
 				knownTags[t] = true
 			}
 		}
+	}
+	if *restoreNames {
+		return restoreFileNames(root, st, cfg, *dryRun)
 	}
 	if *checksumOnly {
 		return verifyAll(ctx, c, root, statePath, st, *maxModels, *dryRun, cliBases, cliAll)
@@ -5094,6 +5182,7 @@ func run() int {
 			}
 			if e := st.Files[idx.rel(it.found)]; e != nil {
 				delete(st.Files, idx.rel(it.found))
+				e.RenamedFrom = append(e.RenamedFrom, idx.rel(it.found))
 				st.Files[idx.rel(to)] = e
 			}
 			fmt.Printf("renamed %s  ->  %s\n", idx.rel(it.found), idx.rel(to))
@@ -5306,3 +5395,279 @@ func fillPreviewInfo(ctx context.Context, c *client, st *stateFile, idx *index, 
 }
 
 func main() { os.Exit(run()) }
+
+// ------------------------------------------------------------ restore names
+
+// oldNameClue is a name a model file had before, from what other programs
+// recorded about it under that name; rank orders clues, lowest first.
+type oldNameClue struct {
+	name, how string
+	rank      int
+}
+
+// oldNameClues gathers, per current path (relative to root), the names model
+// files had before they were renamed, from records that other programs keep
+// under the old path and that still match the file: rgthree's info file (by
+// checksum) and the Model Preview Popup cache (by modified time, which a
+// rename keeps, of the file or of its preview pictures).
+func oldNameClues(root string, st *stateFile) map[string][]oldNameClue {
+	clues := map[string][]oldNameClue{}
+	add := func(rel, name, how string, rank int) {
+		for _, c := range clues[rel] {
+			if c.name == name && c.rank <= rank {
+				return
+			}
+		}
+		clues[rel] = append(clues[rel], oldNameClue{name, how, rank})
+	}
+	bySHA := map[string]string{}
+	type key struct {
+		dir  string
+		size int64
+		ms   int64 // modified time in milliseconds
+	}
+	byTime := map[key]string{}
+	ms := func(t float64) int64 { return int64(math.Round(t * 1000)) }
+	msOf := func(t time.Time) int64 { return ms(float64(t.UnixNano()) / 1e9) }
+	for rel, e := range st.Files {
+		if e == nil {
+			continue
+		}
+		if e.SHA256 != "" {
+			bySHA[e.SHA256] = rel
+		}
+		if fi, err := os.Stat(filepath.Join(root, rel)); err == nil {
+			byTime[key{filepath.Dir(rel), -1, msOf(fi.ModTime())}] = rel
+			// The preview pictures moved along with it, keeping their times too.
+			for _, sc := range sidecars(filepath.Join(root, rel)) {
+				if pi, err := os.Stat(sc); err == nil {
+					byTime[key{filepath.Dir(rel), pi.Size(), msOf(pi.ModTime())}] = rel
+				}
+			}
+		}
+	}
+	gone := func(path string) (string, bool) {
+		rel, err := filepath.Rel(root, path)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			return "", false
+		}
+		_, err = os.Lstat(path)
+		return filepath.ToSlash(rel), errors.Is(err, os.ErrNotExist)
+	}
+
+	walk := func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".rgthree-info.json") {
+			return nil
+		}
+		old, ok := gone(strings.TrimSuffix(p, ".rgthree-info.json"))
+		if !ok {
+			return nil
+		}
+		var info struct {
+			SHA256 string `json:"sha256"`
+		}
+		if data, err := os.ReadFile(p); err == nil && json.Unmarshal(data, &info) == nil {
+			if rel := bySHA[strings.ToLower(info.SHA256)]; rel != "" && filepath.Dir(rel) == filepath.Dir(old) {
+				add(rel, filepath.Base(old), "rgthree info file, same checksum", 0)
+			}
+		}
+		return nil
+	}
+	if entries, err := os.ReadDir(root); err == nil {
+		for _, e := range entries { // type folders may be links (loras -> elsewhere)
+			if fi, err := os.Stat(filepath.Join(root, e.Name())); err == nil && fi.IsDir() {
+				filepath.WalkDir(filepath.Join(root, e.Name())+string(os.PathSeparator), walk)
+			}
+		}
+	}
+
+	var popup struct {
+		Base map[string][]any `json:"base"`
+		Info map[string][]any `json:"info"`
+	}
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(root), "user", "model_preview_popup.cache.json"))
+	if err != nil || json.Unmarshal(data, &popup) != nil {
+		return clues
+	}
+	for path, v := range popup.Base { // [modified time, ...]
+		old, ok := gone(path)
+		if !ok || len(v) == 0 {
+			continue
+		}
+		if t, ok := v[0].(float64); ok {
+			if rel := byTime[key{filepath.Dir(old), -1, ms(t)}]; rel != "" && isModelFile(old) {
+				add(rel, filepath.Base(old), "preview popup cache, same modified time", 1)
+			}
+		}
+	}
+	for path, v := range popup.Info { // [[[modified time, size], ...], settings]
+		old, ok := gone(path)
+		if !ok || len(v) == 0 {
+			continue
+		}
+		outer, _ := v[0].([]any)
+		if len(outer) == 0 {
+			continue
+		}
+		pair, _ := outer[0].([]any)
+		if len(pair) < 2 {
+			continue
+		}
+		t, ok1 := pair[0].(float64)
+		size, ok2 := pair[1].(float64)
+		if !ok1 || !ok2 {
+			continue
+		}
+		rel := byTime[key{filepath.Dir(old), int64(size), ms(t)}]
+		base := filepath.Base(old)
+		i := strings.Index(base, ".preview")
+		if rel == "" || i <= 0 {
+			continue
+		}
+		add(rel, base[:i]+filepath.Ext(rel), "preview popup cache, same preview picture", 2)
+	}
+	return clues
+}
+
+// restoreFileNames gives model files that moFlo renamed the name they had
+// before, in the folder they are in now; previews and info files go along.
+// The old name comes from the state file (renamedFrom) or, for files renamed
+// before moFlo kept that, from oldNameClues, and only for a file that was
+// renamed after it was written (its change time well after its modified time).
+func restoreFileNames(root string, st *stateFile, cfg *config, dryRun bool) int {
+	type move struct{ from, to, how string } // relative to root
+	var moves []move
+	var skipped []string
+	clues := oldNameClues(root, st)
+	for _, rel := range slices.Sorted(maps.Keys(st.Files)) {
+		e := st.Files[rel]
+		if e == nil {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(root, rel)); err != nil {
+			continue
+		}
+		cur := filepath.Base(rel)
+		want, how := "", ""
+		if len(e.RenamedFrom) > 0 {
+			want, how = filepath.Base(e.RenamedFrom[0]), "state file"
+		} else {
+			var sys syscall.Stat_t
+			if syscall.Stat(filepath.Join(root, rel), &sys) != nil || sys.Ctim.Sec-sys.Mtim.Sec < 120 {
+				continue // not renamed since it was written
+			}
+			cs := clues[rel]
+			if len(cs) == 0 {
+				continue
+			}
+			best := slices.MinFunc(cs, func(a, b oldNameClue) int { return a.rank - b.rank })
+			for _, c := range cs {
+				if c.rank == best.rank && c.name != best.name {
+					skipped = append(skipped, fmt.Sprintf("%s: had more than one name before (%s, %s); left as is", rel, best.name, c.name))
+					best.name = ""
+					break
+				}
+			}
+			want, how = best.name, best.how
+		}
+		if want == "" || want == cur || strings.ContainsAny(want, `/\`) {
+			continue
+		}
+		to := filepath.ToSlash(filepath.Join(filepath.Dir(rel), want))
+		if _, err := os.Lstat(filepath.Join(root, to)); err == nil {
+			skipped = append(skipped, fmt.Sprintf("%s: %s already exists", rel, to))
+			continue
+		}
+		moves = append(moves, move{rel, to, how})
+	}
+
+	// Saved workflows name files relative to their type folder (krea2/x.safetensors).
+	var flows strings.Builder
+	filepath.WalkDir(filepath.Join(filepath.Dir(root), "user", "default", "workflows"), func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.EqualFold(filepath.Ext(p), ".json") {
+			if data, err := os.ReadFile(p); err == nil {
+				flows.Write(data)
+			}
+		}
+		return nil
+	})
+	usedBy := func(rel string) string {
+		inner := rel
+		if i := strings.Index(rel, "/"); i >= 0 {
+			inner = rel[i+1:]
+		}
+		if strings.Contains(flows.String(), `"`+inner+`"`) || strings.Contains(flows.String(), `"`+filepath.Base(rel)+`"`) {
+			return ", a saved workflow uses it"
+		}
+		return ""
+	}
+
+	for _, s := range skipped {
+		fmt.Println("skipped", s)
+	}
+	if len(moves) == 0 {
+		fmt.Println("No model files to give their names back.")
+		return 0
+	}
+	verb := "restore"
+	if !dryRun {
+		verb = "restored"
+	}
+	fmt.Printf("\n%d file(s) to give their names back:\n", len(moves))
+	failed := 0
+	for _, m := range moves {
+		if !dryRun {
+			from, to := filepath.Join(root, m.from), filepath.Join(root, m.to)
+			if err := os.Rename(from, to); err != nil {
+				fmt.Fprintf(os.Stderr, "rename %s: %v\n", m.from, err)
+				failed++
+				continue
+			}
+			oldBase := strings.TrimSuffix(from, filepath.Ext(from))
+			newBase := strings.TrimSuffix(to, filepath.Ext(to))
+			pairs := [][2]string{{from + ".rgthree-info.json", to + ".rgthree-info.json"}}
+			for _, sc := range sidecars(from) {
+				pairs = append(pairs, [2]string{sc, newBase + strings.TrimPrefix(sc, oldBase)})
+			}
+			for _, pr := range pairs {
+				if _, err := os.Lstat(pr[0]); err != nil {
+					continue
+				}
+				if _, err := os.Lstat(pr[1]); err == nil {
+					fmt.Fprintf(os.Stderr, "note: %s left as is, %s already exists\n", pr[0], filepath.Base(pr[1]))
+					continue
+				}
+				if err := os.Rename(pr[0], pr[1]); err != nil {
+					fmt.Fprintf(os.Stderr, "rename %s: %v\n", pr[0], err)
+				}
+			}
+			e := st.Files[m.from]
+			delete(st.Files, m.from)
+			e.RenamedFrom = []string{m.to} // its first name: a later run leaves it be
+			st.Files[m.to] = e
+			for _, b := range cfg.Bases {
+				for _, cm := range b.Models {
+					if cm.File == m.from {
+						cm.File = m.to
+					}
+					for _, cv := range cm.Versions {
+						if cv.File == m.from {
+							cv.File = m.to
+						}
+					}
+				}
+			}
+		}
+		fmt.Printf("%s %s  ->  %s   (%s%s)\n", verb, m.from, filepath.Base(m.to), m.how, usedBy(m.to))
+	}
+	if dryRun {
+		fmt.Println("\n-n: nothing renamed. Run without -n to do it.")
+		return 0
+	}
+	st.saveOrWarn()
+	cfg.saveOrWarn()
+	if failed > 0 {
+		return 1
+	}
+	return 0
+}
