@@ -8,6 +8,17 @@ A drop-in replacement for **Save Image** that builds the folder/filename from wh
 
 e.g. `krea2_turbo/2026-11-05/euler-simple/Wackadoodle_Krea2_0.8_inkwash_0.65-8-1-1-123456789_00001_.png`
 
+## Replaces Save Image
+
+Once installed, ComfyUI's own **Save Image** node saves through this one, in every workflow: old ones, API runs, subgraphs and templates. It shows as **Save Image (Tagged Path)** and keeps Save Image's inputs, so existing workflows load unchanged:
+
+- `filename_prefix` is the template. The stock default `ComfyUI` (or empty) means the tagged default layout above; anything else is used as written, with `{tokens}` and ComfyUI's `%tokens%` both filled in. So `krea2-depth/depth` stays `krea2-depth/depth_00001_.png`, but still gets the metadata.
+- The other settings (`workflow_name`, `sampler_pick`, metadata, model panel, ...) are there as optional inputs with the same defaults.
+
+ComfyUI doesn't let a custom node take a built-in node's name, so the swap is made in ComfyUI's node table at startup; ComfyUI's own files are not edited. **Preview Image** is not affected. The separate **Save Image (Tagged Path)** node from before still works in workflows that use it, but is hidden from the node search.
+
+Like the stock node, it saves only when its image is new. When nothing upstream changed (the same depth map from the same picture, say), ComfyUI skips the node, so nothing is saved twice; the node keeps showing the image it saved last, even after that file has been moved away.
+
 ## Install
 
 Put the `Tagged.Image.Saver` folder in `ComfyUI/custom_nodes/` (or symlink it there) and restart ComfyUI. Hard-refresh the browser so the small frontend script loads. The node is **Save Image (Tagged Path)** under `image`.

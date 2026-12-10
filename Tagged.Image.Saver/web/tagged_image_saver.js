@@ -1,6 +1,6 @@
 import { app } from "../../scripts/app.js";
 
-const NODE_TYPE = "TaggedImageSaver";
+const NODE_TYPES = ["TaggedImageSaver", "SaveImage"];  // SaveImage is replaced by the tagged saver
 
 function stem(value) {
   return String(value).split(/[\\/]/).pop().replace(/\.json$/i, "").trim();
@@ -40,7 +40,7 @@ function resolveWorkflowName(widget) {
 app.registerExtension({
   name: "TaggedImageSaver.WorkflowName",
   async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData.name !== NODE_TYPE) return;
+    if (!NODE_TYPES.includes(nodeData.name)) return;
 
     const onNodeCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
