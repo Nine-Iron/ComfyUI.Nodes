@@ -203,8 +203,63 @@ class TaggedImageSaver(SaveImage):
         return {"ui": {"images": results}, "result": (images,)}
 
 
+class TaggedSaveImage(TaggedImageSaver):
+    """Runs in place of ComfyUI's own 'SaveImage', so every Save Image node in every
+    workflow (old ones, API runs, subgraphs, templates) saves through the tagged saver.
+
+    It keeps Save Image's inputs (images, filename_prefix) so existing workflows load
+    unchanged. filename_prefix is the template: the stock default 'ComfyUI' (or empty)
+    means the tagged default layout; anything else is used as written, with {tokens}
+    and ComfyUI's %tokens% both filled in."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        base = TaggedImageSaver.INPUT_TYPES()
+        req = base["required"]
+        return {
+            "required": {
+                "images": req["images"],
+                "filename_prefix": ("STRING", {
+                    "default": "ComfyUI",
+                    "tooltip": "Folder/filename template. 'ComfyUI' = the tagged default layout "
+                               f"({DEFAULT_TEMPLATE}). " + TEMPLATE_HELP,
+                }),
+            },
+            "optional": {"workflow_name": req["workflow_name"], "sampler_pick": req["sampler_pick"],
+                         **base["optional"]},
+            "hidden": base["hidden"],
+        }
+
+    FUNCTION = "save_prefixed"
+    DEPRECATED = False  # the parent is hidden from search below; this one must not be
+    DESCRIPTION = ("Save Image, replaced by the Tagged Image Saver: the folder/filename comes from "
+                   "filename_prefix, used as a template ('ComfyUI' = the tagged default layout), and "
+                   "the PNG gets the model, LoRAs, prompt and sampler settings as metadata.")
+
+    def save_prefixed(self, images, filename_prefix="ComfyUI", workflow_name="auto",
+                      sampler_pick="nearest", **kwargs):
+        prefix = (filename_prefix or "").strip()
+        template = DEFAULT_TEMPLATE if prefix in ("", "ComfyUI") else prefix
+        return self.save_tagged(images, template, workflow_name, sampler_pick, **kwargs)
+
+
+def _replace_stock_save_image():
+    """ComfyUI won't let a custom node's NODE_CLASS_MAPPINGS take a built-in name, so
+    swap the entry in its table directly. PreviewImage is a separate class: untouched."""
+    import nodes
+    nodes.NODE_CLASS_MAPPINGS["SaveImage"] = TaggedSaveImage
+    nodes.NODE_DISPLAY_NAME_MAPPINGS["SaveImage"] = "Save Image (Tagged Path)"
+    log.info("Tagged Image Saver: 'Save Image' now saves through the tagged saver")
+
+
+_replace_stock_save_image()
+
+# The separate node stays so workflows that use it keep working, but is hidden from
+# search: Save Image is the tagged saver now, and two entries would be confusing.
+TaggedImageSaver.DEPRECATED = True
+
 NODE_CLASS_MAPPINGS = {"TaggedImageSaver": TaggedImageSaver}
-NODE_DISPLAY_NAME_MAPPINGS = {"TaggedImageSaver": "Save Image (Tagged Path)"}
+NODE_DISPLAY_NAME_MAPPINGS = {"TaggedImageSaver": "Save Image (Tagged Path, old node)"}
 WEB_DIRECTORY = "./web"
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]

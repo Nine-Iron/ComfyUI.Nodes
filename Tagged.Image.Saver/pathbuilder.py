@@ -227,13 +227,56 @@ def pick_anchor(prompt, dist, save_id, ignored, pick):
     return choose(_is_sampler) or choose(_is_custom_sampler) or save_id
 
 
+def downstream_sampler(prompt, dist, save_id, ignored):
+    """For a save with no sampler upstream (a depth map, a preprocessor output): the
+    sampler that uses the same image, i.e. one whose upstream shares a node with this
+    save's upstream. Nearest to the shared node wins. None if no sampler uses it."""
+    mine = {n for n in dist if n != save_id}
+    if not mine:
+        return None
+    best = None
+    for nid, node in prompt.items():
+        inputs = node.get("inputs") or {}
+        if nid in dist or ignored(nid) or not (_is_sampler(inputs) or _is_custom_sampler(inputs)):
+            continue
+        up = upstream_distances(prompt, nid)
+        shared = [up[n] for n in mine if n in up]
+        if shared:
+            key = (min(shared), natural_id(nid))
+            if best is None or key < best[0]:
+                best = (key, nid)
+    return best[1] if best else None
+
+
+# Inputs that carry a diffusion model. A loader counts for {model} only when it feeds
+# one of these, so a depth or other preprocessor model upstream (Depth Anything's
+# ckpt_name, say) is never taken for the checkpoint.
+MODEL_INPUT_KEYS = ("model", "unet", "base_model", "unet_model", "diffusion_model")
+
+
+def _model_feeders(prompt, node_ids) -> set:
+    feeders = set()
+    for nid in node_ids:
+        for key, value in ((prompt.get(nid) or {}).get("inputs") or {}).items():
+            if is_link(value) and (key in MODEL_INPUT_KEYS or re.fullmatch(r"model_?\d+", key)):
+                feeders.add(str(value[0]))
+    return feeders
+
+
 def harvest_fields(prompt, anchor, ignored) -> dict:
-    """Each field from the anchor first, then the nearest node upstream of it."""
+    """Each field from the anchor first, then the nearest node upstream of it.
+    {model} comes from the nearest loader that feeds a model input (falling back to
+    the nearest node with ckpt_name/unet_name if none does)."""
     order = sorted(upstream_distances(prompt, anchor).items(),
                    key=lambda kv: (kv[1], natural_id(kv[0])))
+    feeders = _model_feeders(prompt, [nid for nid, _ in order])
     values = {}
     for token, keys in FIELD_KEYS.items():
-        for nid, _ in order:
+        candidates = order
+        if token == "model":
+            preferred = [(nid, d) for nid, d in order if nid == anchor or nid in feeders]
+            candidates = preferred + [x for x in order if x not in preferred]
+        for nid, _ in candidates:
             if nid != anchor and ignored(nid):
                 continue
             inputs = prompt[nid].get("inputs") or {}
@@ -405,6 +448,15 @@ def build_prefix(prompt, node_id, template=DEFAULT_TEMPLATE, workflow_name="",
     anchor = pick_anchor(prompt, dist, save_id, ignored, sampler_pick) if dist else save_id
     fields = harvest_fields(prompt, anchor, ignored) if anchor in prompt else {}
     loras = collect_loras(prompt, dist, save_id, ignored, return_types) if dist else []
+    # No sampler upstream (a depth map, say): name the file from the sampler that uses
+    # the same image, so it lands next to that image with the same fields. Only the
+    # path; the metadata still describes what made this image.
+    path_fields, path_loras = fields, loras
+    via = downstream_sampler(prompt, dist, save_id, ignored) if dist and anchor == save_id else None
+    if via:
+        path_fields = harvest_fields(prompt, via, ignored)
+        vdist = upstream_distances(prompt, via)
+        path_loras = collect_loras(prompt, vdist, via, ignored, return_types)
 
     name = str(workflow_name or "").strip()
     if not name or name.lower() == "auto":
@@ -422,21 +474,21 @@ def build_prefix(prompt, node_id, template=DEFAULT_TEMPLATE, workflow_name="",
         if token == "time":
             return sanitize(comfy_date(arg or "hhmmss", now))
         if token == "loras":
-            return sanitize(format_loras(loras, lora_name_max, no_lora_text))
+            return sanitize(format_loras(path_loras, lora_name_max, no_lora_text))
         if token == "lora_names":
-            names = [sanitize(model_stem(l["name"]), lora_name_max) for l in loras]
+            names = [sanitize(model_stem(l["name"]), lora_name_max) for l in path_loras]
             return "_".join(names) if names else sanitize(no_lora_text)
         if token == "lora_count":
-            return str(len(loras))
+            return str(len(path_loras))
         if token == "width":
             return str(width)
         if token == "height":
             return str(height)
         if token == "model":
-            value = fields.get("model")
+            value = path_fields.get("model")
             return sanitize(model_stem(value)) if value is not None else ""
         if token in FIELD_KEYS:
-            return sanitize(fmt_num(fields.get(token)))
+            return sanitize(fmt_num(path_fields.get(token)))
         return match.group(0)
 
     rendered = _TOKEN.sub(render, template or DEFAULT_TEMPLATE)
@@ -450,7 +502,7 @@ def build_prefix(prompt, node_id, template=DEFAULT_TEMPLATE, workflow_name="",
 
     info = {"anchor": anchor if anchor != save_id else None,
             "anchor_class": (prompt.get(anchor) or {}).get("class_type") if anchor != save_id else None,
-            "fields": fields, "loras": loras}
+            "fields": fields, "loras": loras, "path_from": via}
     return prefix, info
 
 
