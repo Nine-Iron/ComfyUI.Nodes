@@ -9,9 +9,10 @@ import { app } from "../../scripts/app.js";
 // each ship a copy; whichever loads first creates it and the others register
 // into it, so all sweep nodes in a workflow share one counter (a full grid of
 // runs). Keep the copies identical and bump ENGINE_VERSION in all of them.
-const ENGINE_VERSION = 5;
+const ENGINE_VERSION = 10;
 
 function createEngine(app, previous) {
+  previous?.stop?.(); // an older engine's graph watcher
   const KINDS = { ...(previous?.KINDS ?? {}) };
   const MAX_VALUES = 1000;
   const FOLLOW = "same as model";
@@ -104,7 +105,8 @@ function createEngine(app, previous) {
   // nothing wired in, every node in the workflow that has its kind's widgets.
   function targets(node) {
     const names = kindOf(node).params.map((p) => p.target);
-    const fits = (n) => n && !kindOf(n) && names.some((name) => widget(n, name));
+    // Muted (2) or bypassed (4) nodes don't run: leave them out.
+    const fits = (n) => n && !kindOf(n) && n.mode !== 2 && n.mode !== 4 && names.some((name) => widget(n, name));
     if (isConnected(node)) {
       const found = [];
       (node.inputs ?? []).forEach((inp, i) => {
@@ -122,10 +124,12 @@ function createEngine(app, previous) {
   const keyOf = (p) => p.key ?? p.target;
 
   // Helpers a kind with its own plan()/apply()/describe() can use.
-  const H = { widget, classOf, kindOf, graphNodes, expandNumbers, isConnected, nameOf: (n) => nameOf(n), FOLLOW };
+  const H = { widget, classOf, kindOf, graphNodes, expandNumbers, expandCombo, comboOptions, targets, upstream, isConnected,
+    nameOf: (n) => nameOf(n), FOLLOW };
 
   // One node's settings: the value list of every parameter that is not off.
-  // A kind may build its own (dynamic) parameter list with plan(node, H).
+  // A kind may build its own (dynamic) parameter list with plan(node, H), and a
+  // combo parameter may pick its own values with select(node, options, H).
   function buildPlan(node) {
     const kind = kindOf(node);
     if (kind.plan) {
@@ -135,23 +139,27 @@ function createEngine(app, previous) {
       return pl;
     }
     const tgs = targets(node);
-    const params = [], errors = [];
+    const params = [], errors = [], absent = [];
     for (const p of kind.params) {
       const mode = widget(node, p.mode)?.value ?? "off";
       if (mode === "off") continue;
       if (mode === FOLLOW) { params.push({ ...p, mode }); continue; }
       const spec = widget(node, p.name)?.value ?? "";
-      if (p.kind === "combo" && tgs.length && !tgs.some((t) => widget(t, p.target))) {
-        errors.push(`${p.name}: no ${kind.noun} here has ${p.target} (set ${p.mode} to off)`);
+      if (p.kind === "combo" && !tgs.length) continue; // "no ... found" says it all
+      if (p.kind === "combo" && !tgs.some((t) => widget(t, p.target))) {
+        // ifPresent: no loader of that sort here (e.g. no checkpoint loader in a
+        // diffusion-model workflow) just leaves it out; an error only if nothing is left.
+        (p.ifPresent ? absent : errors).push(`${p.name}: no ${kind.noun} here has ${p.target} (${p.absentHint ?? `set ${p.mode} to off`})`);
         continue;
       }
-      const res = p.kind === "combo"
-        ? expandCombo(spec, comboOptions(tgs.map((t) => widget(t, p.target)).find(Boolean)))
-        : expandNumbers(spec, p.kind);
+      const opts = p.kind === "combo" ? comboOptions(tgs.map((t) => widget(t, p.target)).find(Boolean)) : null;
+      const res = p.kind !== "combo" ? expandNumbers(spec, p.kind)
+        : p.select ? p.select(node, opts, H) : expandCombo(spec, opts);
       errors.push(...res.errors.map((e) => `${p.name}: ${e}`));
       if (res.values.length) params.push({ ...p, mode, values: res.values });
-      else errors.push(`${p.name}: no values`);
+      else if (!res.errors.length) errors.push(`${p.name}: no values`);
     }
+    if (!params.length && !errors.length) errors.push(...absent);
     if (!tgs.length) errors.unshift(isConnected(node) ? `what is wired in is not a ${kind.noun}` : `no ${kind.noun} found`);
     // A target widget that rounds (ComfyUI rounds float widgets to their step
     // by default) would turn finer values into duplicates: say so.
@@ -178,7 +186,12 @@ function createEngine(app, previous) {
       .sort((a, b) => (kindOf(a).order ?? 0) - (kindOf(b).order ?? 0)
         || (a.pos?.[1] ?? 0) - (b.pos?.[1] ?? 0) || (a.pos?.[0] ?? 0) - (b.pos?.[0] ?? 0))
       .map(buildPlan);
-    const sweep = plans.filter((pl) => pl.ok).flatMap((pl) => pl.params.filter((p) => p.mode === "sweep").map((p) => ({ p, pl })));
+    // Slowest first. A parameter's own `order` can move it out of its node's
+    // place (Checkpoint Sweep's clips change fastest of all, the model slowest).
+    const rank = (s) => s.p.order ?? s.pl.kind.order ?? 0;
+    const sweep = plans.filter((pl) => pl.ok)
+      .flatMap((pl) => pl.params.filter((p) => p.mode === "sweep").map((p) => ({ p, pl })))
+      .sort((a, b) => rank(a) - rank(b));
     const total = sweep.reduce((n, s) => n * s.p.values.length, 1);
     return { plans, sweep, total };
   }
@@ -240,6 +253,12 @@ function createEngine(app, previous) {
         }
         const v = vals[p.target] === FOLLOW ? widget(t, p.follows)?.value : vals[p.target];
         if (v === undefined) continue;
+        // Loaders of different sorts list different files (Load Diffusion Model vs
+        // the GGUF loader): never give one a name it does not have.
+        if (p.kind === "combo" && !comboOptions(w).includes(v)) {
+          skipped.push(`${p.target} on #${t.id}: not in its list`);
+          continue;
+        }
         w.value = v;
         w.callback?.(v);
       }
@@ -263,6 +282,7 @@ function createEngine(app, previous) {
     const shared = gp.plans.filter((pl) => pl.ok).length > 1 ? " across all sweep nodes" : "";
     for (const n of graphNodes(graph)) {
       if (!kindOf(n)) continue;
+      try { kindOf(n).refreshUI?.(n, H); } catch (e) { console.warn("sweep: refreshUI failed", e); }
       const pl = gp.plans.find((x) => x.node === n);
       if (!pl) { setStatus(n, n.mode === 4 ? "bypassed" : n.mode === 2 ? "muted" : "off"); continue; }
       if (!pl.ok) { setStatus(n, pl.errors.join("; ") || "every setting is off"); continue; }
@@ -273,12 +293,47 @@ function createEngine(app, previous) {
     }
   }
 
+  // Watches the whole graph: any change anywhere (a widget value, bypass/mute,
+  // a node or link added or removed) refreshes every sweep node's status, run
+  // count and lists. Right after a queue it stays quiet for a moment, so what
+  // the run itself changed (the values set here, a seed's "randomize") leaves
+  // the "Ran ..." status in place.
+  const sigs = new WeakMap();
+  let quietUntil = 0;
+  function signature(graph) {
+    const parts = [];
+    for (const n of graphNodes(graph)) {
+      const vals = (n.widgets ?? []).filter((w) => !(kindOf(n) && w.name === "status")).map((w) => {
+        const v = w.value;
+        if (v === null || typeof v !== "object") return String(v);
+        try { return JSON.stringify(v); } catch { return "[object]"; }
+      });
+      parts.push(`${n.id}|${classOf(n)}|${n.mode}|${vals.join("\u0001")}`);
+    }
+    const links = graph.links;
+    parts.push((links instanceof Map ? [...links.keys()] : Object.keys(links ?? {})).join(","));
+    return parts.join("\n");
+  }
+  const watcher = setInterval(() => {
+    for (const g of new Set([app.graph, app.canvas?.graph])) {
+      if (!g || !graphNodes(g).some((n) => kindOf(n))) continue;
+      let sig;
+      try { sig = signature(g); } catch { continue; }
+      if (sig === sigs.get(g)) continue;
+      const first = !sigs.has(g);
+      sigs.set(g, sig);
+      if (!first && performance.now() >= quietUntil) previewAll(g);
+    }
+  }, 500);
+  const stop = () => clearInterval(watcher);
+
   // Once per queued prompt (the first sweep node's hook does the work for all).
   let ranThisPrompt = false;
   function beforeQueued(graph) {
     if (ranThisPrompt) return;
     ranThisPrompt = true;
     queueMicrotask(() => { ranThisPrompt = false; });
+    quietUntil = performance.now() + 1500;
     const gp = globalPlan(graph);
     if (!gp.plans.some((pl) => pl.ok)) return previewAll(graph);
     const idx = getIndex(gp);
@@ -289,6 +344,7 @@ function createEngine(app, previous) {
     for (const pl of gp.plans) {
       if (!pl.ok) { setStatus(pl.node, pl.errors.join("; ") || "every setting is off"); continue; }
       const skipped = apply(pl, vals.get(pl.node), ctx);
+      try { pl.kind.afterApply?.(pl, vals.get(pl.node), H, ctx); } catch (e) { console.warn("sweep: afterApply failed", e); }
       const tag = gp.sweep.length ? `#${idx + 1}/${gp.total} ` : "";
       const done = gp.sweep.length && next === 0 ? " (sweep done, starts over)" : "";
       setStatus(pl.node, `Ran ${tag}${describe(pl, vals.get(pl.node), true, ctx)}${done}${skipped.length ? ` [skipped: ${skipped.join(", ")}]` : ""}`);
@@ -363,7 +419,7 @@ function createEngine(app, previous) {
   // For a kind's own UI: a changed setting starts the sweep over / refreshes the preview.
   const restart = (graph) => { if (graph) { setIndex(graph, 0); later(graph); } };
 
-  return { version: ENGINE_VERSION, KINDS, setup, restart, refresh: later, H };
+  return { version: ENGINE_VERSION, KINDS, setup, restart, refresh: later, H, stop };
 }
 
 function sweepEngine(app) {
@@ -464,8 +520,14 @@ const maxLoras = (node, H) => Math.max(0, Math.floor(Number(H.widget(node, "max_
 // strengths) is picked at the first run of a pass and held for the rest of it,
 // so every checkpoint gets the same LoRAs. Kept in node.properties.loraHeld.
 const HOLD = "same for every checkpoint";
-const holdMode = (graph, H) => H.graphNodes(graph ?? app.graph).some((n) => H.classOf(n) === "CheckpointSweep"
-  && H.widget(n, "enabled")?.value && n.mode !== 2 && n.mode !== 4 && H.widget(n, "random_loras")?.value === HOLD);
+const ckptSweeps = (graph, H) => H.graphNodes(graph ?? app.graph).filter((n) => H.classOf(n) === "CheckpointSweep"
+  && H.widget(n, "enabled")?.value && n.mode !== 2 && n.mode !== 4);
+// Checkpoint Sweep's random_loras = off (or its old randomize_loras switch
+// off): the LoRA Sweep does nothing at all.
+const lorasLeftAlone = (graph, H) => ckptSweeps(graph, H).some((n) => H.widget(n, "random_loras")?.value === "off"
+  || H.widget(n, "randomize_loras")?.value === false);
+const holdMode = (graph, H) => !lorasLeftAlone(graph, H)
+  && ckptSweeps(graph, H).some((n) => H.widget(n, "random_loras")?.value === HOLD);
 const heldSig = (pl, H) => `${maxLoras(pl.node, H)}|` + pl.params.map((p) => `${p.key}:${p.mode}:${p.values.join(",")}`).join(";");
 
 // The held set if it still fits the current settings, else null.
@@ -525,6 +587,9 @@ sweepEngine(app).KINDS.LoraSweep = {
     if (sig !== node.__loraRendered) {
       node.__loraRendered = sig;
       setTimeout(() => renderList(node), 0);
+    }
+    if (lorasLeftAlone(node.graph, H)) {
+      return { tgs: [], rows, params: [], errors: ["left alone (Checkpoint Sweep random_loras is off)"], ok: false, targetText: "" };
     }
     return { tgs: [...new Set(rows.map((r) => r.node))], rows, params, errors, ok: rows.length > 0 && !errors.length, targetText: "" };
   },

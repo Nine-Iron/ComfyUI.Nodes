@@ -9,7 +9,7 @@ Small tools for working with models and prompts in [ComfyUI](https://github.com/
 | [`Model.Preview.Popup/`](#model-preview-popup) | Frontend extension (no nodes) | Shows a large preview popup when you hover a model in the Model Library sidebar, with the prompt and settings each preview was made with, and lets you hide base models you don't use. |
 | [`Checkpoint.Sweep/`, `Sampler.Sweep/`, `Lora.Sweep/`](#sweeps) | Custom nodes | Change the checkpoint, sampler settings or LoRA strengths on every run of a batch, through every combination or at random. |
 | [`Image.Recall/`](#image-recall) | Custom nodes + subgraph | Drop an image anywhere: a subgraph reloads the checkpoint, LoRAs, prompts and settings it was made with, lists them for editing, and outpaints, upscales, or both. |
-| [`Krea2.Depth/`](#krea2-depth) | Custom node | Runs the Krea-2 depth ControlNet-LoRA on ComfyUI's built-in Krea-2, so a generation follows the 3D layout of an image you give it. |
+| [`Krea2.Depth/`](#krea2-depth) | Custom nodes | Runs the Krea-2 depth ControlNet-LoRA on ComfyUI's built-in Krea-2, so a generation follows the 3D layout of an image you give it. Save Depth Map saves numbered depth maps and never the same one twice. |
 | [`moFlo/`](#moflo) | Command-line tool (Go) | Downloads the models you have liked on Civitai, with preview images, skipping anything you already have. |
 
 Each one works on its own, and they work well together: moFlo saves previews, their generation settings, and base-model tags in the layout Model Preview Popup reads, and LoRA Tag Picker reads the tags inside the LoRAs it downloads.
@@ -245,16 +245,30 @@ Each setting has a mode: **off** (leave it alone), **sweep** (step through the l
 
 ### Checkpoint Sweep
 
-`checkpoint_mode` / `checkpoints` drive `ckpt_name`; `diffusion_mode` / `diffusion_models` drive `unet_name` (off by default). For a workflow with only Load Diffusion Model, set `checkpoint_mode` to off and `diffusion_mode` to sweep.
+`checkpoint_mode` / `checkpoints` drive `ckpt_name` on checkpoint loaders; `diffusion_mode` / `diffusion_models` drive `unet_name` on Load Diffusion Model and Unet Loader (GGUF). Both are on (sweep) by default, and either one is skipped when the workflow has no loader of that sort, so a GGUF-only or checkpoint-only workflow works as is. With both a Load Diffusion Model and a GGUF loader, the list holds both loaders' files, and each loader is only ever given a file from its own list.
+
+`clip_mode` / `clips` drive `clip_name` on Load CLIP and CLIPLoader (GGUF), with the same check-box list (off by default). Clips change fastest of everything swept, then LoRA Sweep's strengths, then the model: every clip for each LoRA setting, for each model. With nothing wired into Checkpoint Sweep it drives every CLIP loader; with loaders wired in, wire the CLIP loader into `clip` as well (and take the `clip` output on). Dual and triple CLIP loaders (`clip_name1`, `clip_name2`) are not swept.
+
+To sweep regular diffusion models and GGUF files in one pass, wire Load Diffusion Model's MODEL into `model` and Unet Loader (GGUF)'s MODEL into `model_2`, then connect Checkpoint Sweep's `model` output to the sampler. Each run, the `model` output carries the model from whichever loader got that run's file, and only that loader runs: both inputs are lazy, so the other model is never loaded. The status line says which input was used, e.g. *(via model_2)*.
+
+Below each mode is a list of every model the loader lists, each with a check box, with an **only checked** box above it:
+
+- **only checked** not ticked: every model in the list is used (the check marks are ignored; the list is dimmed).
+- **only checked** ticked: only the checked models are used. With none checked, the status says *nothing checked* and nothing runs.
+
+Each list shows 8 rows and scrolls with the mouse wheel. The count on the right shows how many are checked. Workflows saved with the old text boxes (`sdxl1/*`, `*juggernaut*`) load with those models checked and **only checked** ticked; `*` loads as every model.
 
 `random_loras` decides what a LoRA Sweep in the same workflow does while the checkpoints change:
 
+- **off**: the LoRA Sweep is left alone. It sets no strengths and picks nothing, so the LoRA loaders keep whatever values they have, and its rows no longer add to the combination count. Its status reads *left alone (Checkpoint Sweep random_loras is off)*.
 - **new each run** (default): every run picks new random LoRAs and strengths, so each checkpoint gets a different set.
 - **same for every checkpoint**: at the first run of a pass, LoRA Sweep picks its full set once: every LoRA set to **on**, plus random ones up to `max_loras`, with their random strengths. Every checkpoint in the pass then uses that same set, so the checkpoints are compared on the same LoRAs. LoRAs set to **sweep** still step through their strengths for each checkpoint. When the sweep starts over (after the last combination, **restart sweep**, or any changed setting), it picks a new set.
 
+Workflows saved with the old `randomize_loras` switch turned off load with `random_loras` set to **off**.
+
 The status line of each node shows which mode is on. LoRA Sweep shows the held set as *(held for every checkpoint)*, and Checkpoint Sweep says *(no LoRA Sweep)* if there is none.
 
-`*` respects Model Preview Popup's base filter: base models you have hidden there are not swept.
+The lists respect Model Preview Popup's base filter: base models you have hidden there are not listed or swept.
 
 Every new model is a full load, which takes a while on small machines such as a Jetson, and **random** may load a different model every run. Prefer **sweep** for checkpoints, and keep the list short, for example a few patterns rather than `*` across a large folder.
 
@@ -418,6 +432,17 @@ With a mask, the area outside it comes out as a normal image, not a flat wall. T
 
 Best inputs are photos and renders with real perspective. Flat illustrations give an almost uniform depth map, so the control has little to work with. Use one Krea2 Depth Apply per model; a second one on the same model is refused.
 
+### Save Depth Map
+
+Saves depth maps as `depth_00001.png`, `depth_00002.png`, ... in `output/depth/` (the `folder` input), and never saves the same map twice. It keeps its own list, `depth_maps.json`, in that folder. Each entry holds the file name, a hash of the map's pixels, its size, and the image file it was made from, with that file's hash, found by following the links upstream to the Load Image node.
+
+- A map is **not saved** if its pixels match a map on the list, or if it comes from the same source image (same content, same size). The node shows the earlier file instead, and the console says `already saved as depth_00012.png`.
+- If that earlier file has been deleted, the map is saved again.
+- **save_anyway** (off by default) saves it regardless, under the next number, every time you queue.
+- The number keeps counting across restarts. The next one is one past the highest of the list's counter and the `depth_N` files already in the folder, so deleting the list doesn't reuse numbers.
+
+Outputs: the images (passed through) and the file name, so it can sit in the middle of a chain.
+
 ## moFlo
 
 A command-line tool that downloads the models you have liked on Civitai into your ComfyUI models folder, without ever fetching one you already have. It also saves preview images in the layout Model Preview Popup reads, can tag file names with their base model, and can identify model files you got elsewhere.
@@ -467,7 +492,6 @@ moflo -rename-only -local -guess   # and tag the ones Civitai does not know from
 moflo -tag folder -rename-only     # switch to loras/flux1_dev/x.safetensors style
 moflo -restore-names -n  # list model files moFlo renamed, with the name each had before
 moflo -restore-names     # give them that name back (previews and info files too)
-moflo -latest            # also fetch the newest version when you hold an older one
 moflo -checksum          # checksum every model file now (slow, once)
 moflo -ea                # only retry early access versions refused before
 moflo -ea -all           # retry those, and do everything a normal run does
@@ -489,7 +513,6 @@ Start with `-n` to see the plan before anything is written. Ctrl+C stops cleanly
 | `-restore-names` | off | Give model files moFlo renamed the name they had before, in the folder they are in now; see [Getting old names back](#getting-old-names-back) |
 | `-local` | off | Also look up model files that are not liked models on Civitai by checksum, so they get tagged and previewed too |
 | `-guess` | off | Tag model files Civitai does not know from the base model their own metadata names |
-| `-latest` | off | Fetch the newest version even when an older one is on disk |
 | `-checksum` | off | Checksum every model file with none on record (files that could be a liked file, or a copy of another, are checksummed anyway) |
 | `-ea` | off | Retry early access versions refused before; with `-all`, also do a normal run |
 | `-yes` | off | Go ahead without asking |
@@ -527,7 +550,6 @@ The file looks like this (the `help` section, written by the tool, explains ever
     "models": "/home/jetson/ComfyUI/models",
     "tag": "front",
     "previews": 1,
-    "latest": false,
     "yes": false
   },
   "bases": {
@@ -535,11 +557,10 @@ The file looks like this (the `help` section, written by the tool, explains ever
       "name": "Flux.1 D",
       "download": true,
       "previews": 3,
-      "latest": null,
       "models": {
-        "10": { "name": "Amanita", "type": "LORA", "download": true, "status": "on disk",
+        "10": { "name": "Amanita", "type": "LORA", "download": true, "update": "replace", "status": "on disk",
                 "version": "v1-flux", "file": "loras/flux1_dev_Amanita.safetensors", "updated": "2026-10-16" },
-        "40": { "name": "Early Bird", "type": "LORA", "download": true,
+        "40": { "name": "Early Bird", "type": "LORA", "download": true, "update": "keep",
                 "status": "held back: refused Oct 16 (403 ...); early access ends Jan 1 2099" }
       }
     },
@@ -547,14 +568,13 @@ The file looks like this (the `help` section, written by the tool, explains ever
       "name": "SDXL 1.0",
       "download": true,
       "previews": null,
-      "latest": null,
       "models": {
-        "10": { "name": "Amanita", "type": "LORA", "download": false,
+        "10": { "name": "Amanita", "type": "LORA", "download": false, "update": "replace",
                 "status": "skipped: not downloaded: \"download\" is false for it in the config" }
       }
     },
-    "pony": { "name": "Pony", "download": false, "previews": null, "latest": null, "models": {
-        "10": { "name": "Amanita", "type": "LORA", "download": true, "status": "base model not downloaded" } } }
+    "pony": { "name": "Pony", "download": false, "previews": null, "models": {
+        "10": { "name": "Amanita", "type": "LORA", "download": true, "update": "never", "status": "base model not downloaded" } } }
   }
 }
 ```
@@ -564,11 +584,24 @@ The file looks like this (the `help` section, written by the tool, explains ever
 | `settings` | Every flag's default | Settings missing from the file, at their built-in default |
 | `newBaseModels` | `ask`, `download` or `skip` | |
 | `bases.<base>.download` | `true` / `false` (`null`: not chosen yet, asked about) | Your answer to the numbered list |
-| `bases.<base>.previews`, `.latest` | A number / `true` or `false` for this base only; `null` uses the setting. A `-previews` or `-latest` flag on the command line wins. | |
+| `bases.<base>.previews` | A number for this base only; `null` uses the setting. A `-previews` flag on the command line wins. | |
 | `bases.<base>.models.<id>.download` | `false` keeps this liked model from being downloaded for this base | `true` for a model met for the first time |
+| `bases.<base>.models.<id>.update` | What a newer version than the one on disk does: `replace`, `keep` or `never` (see [Updates](#updates)) | `replace` for a model met for the first time |
 | `bases.<base>.models.<id>` other fields | | Name, type, status, version, file, date of the last change (for the newest version); `versions`: name, status and file of each version handled, by version id |
 
 Models are keyed by their Civitai model id, and listed under every base model they have a version for, including base models you do not download, so you can switch one off before turning its base on. To get one LoRA for one base model only, set `"download": false` on it under the others. Upscalers and other models with no base model are under `none`. A model you unlike is kept and marked `no longer liked`.
+
+#### Updates
+
+Every run checks the liked models of the base models it handles that run for a version newer than the one you have. Each model's `update` says what happens:
+
+| `update` | A newer version is... |
+| --- | --- |
+| `replace` (default) | Downloaded. Once it checks out, the older version and its previews and info files are removed. When the new version has the same file name as the old one, it takes the old file's place in one step, so saved workflows keep working. |
+| `keep` | Downloaded beside the older version, which stays. |
+| `never` | Not downloaded; you stay with the version you have. |
+
+An older version is only removed when its checksum shows it is that version: a file matched by name and size alone is kept, with a note (moFlo asks to checksum such files before planning, and `-checksum` does all of them). A file a symbolic link points to is never removed. When the newer version is not downloaded after all (`"download": false`, early access held back, `-previews-only`, `-rename-only`), the older one stays and is handled as a file you have. `-n` shows every replacement before it happens. The `-latest` flag and per-base `latest` of earlier versions are gone; they are dropped from the config file.
 
 The tool only ever rewrites its own parts. If you edit the file while a run is going, your edits are kept; they take effect on the next run. A mistake in the file stops the run with its line and column. A config from civitai-likes (see above) is imported the first time and no longer read.
 
@@ -608,9 +641,9 @@ Tags are short forms of Civitai's base model names: `Flux.1 D` is `flux1_dev`, `
 
 ### What it does
 
-- **Versions.** A liked model with versions for several base models gets one file per selected base model, the newest version for each.
+- **Versions.** A liked model with versions for several base models gets one file per selected base model, the newest version for each. When a newer version comes out, the next run gets it and, by default, removes the older one; see [Updates](#updates).
 - **Placement.** Each Civitai model type goes to its ComfyUI folder: checkpoints, `loras` (LORA, LoCon, DoRA), `embeddings`, `vae`, `controlnet`, `upscale_models`, `hypernetworks`, `animatediff_models`.
-- **Duplicate checks.** Before downloading, each file is checked against the whole models tree, whatever folder it was filed under and whichever `-tag` form it has: first by name for every version, then by size and SHA-256 to catch a copy saved under another name. Only what is missing is downloaded, and nothing is ever overwritten. A file that could be a liked file under another name (the same size, or the same name for two liked files) needs a checksum to settle it. moFlo asks first: it lists each file it wants to checksum with the reason, the total size, and what happens without it, and checksums only on yes (`-yes` says yes; no answer counts as no). Each file is checksummed once and the result kept, so the question does not come back for it. Said no, such a file is left alone and so is the liked file it may be, so nothing is downloaded twice; the next run asks again. `-checksum` and `-local` are themselves the request, so they do not ask.
+- **Duplicate checks.** Before downloading, each file is checked against the whole models tree, whatever folder it was filed under and whichever `-tag` form it has: first by name for every version, then by size and SHA-256 to catch a copy saved under another name. Only what is missing is downloaded, and nothing is ever overwritten, except an older version that a newer one with the same name replaces (see [Updates](#updates)). A file that could be a liked file under another name (the same size, or the same name for two liked files) needs a checksum to settle it. moFlo asks first: it lists each file it wants to checksum with the reason, the total size, and what happens without it, and checksums only on yes (`-yes` says yes; no answer counts as no). Each file is checksummed once and the result kept, so the question does not come back for it. Said no, such a file is left alone and so is the liked file it may be, so nothing is downloaded twice; the next run asks again. `-checksum` and `-local` are themselves the request, so they do not ask.
 - **Copies and leftovers.** The same file stored twice in one models folder (as two runs with different `-tag` leave behind, `loras/sdxl1/x` and `loras/sdxl1_x`, say) is found by checksum (asked first, as above) and cut down to one: the copy named the way `-tag` names files now is kept (else the one with the most previews, else the oldest), and its twin's previews and settings files move over when it lacks them. A partial download (`.part`) whose finished file is already there is removed, and so is a failed download (`.unverified`) of a file now on disk and checksummed, under any `-tag` form. Both are listed in the plan with the space they free, and happen only when you say yes. A file a symbolic link points to is never removed or renamed, and copies in different folders (`loras` and `checkpoints`) are left alone.
 - **Previews.** Each model file gets the first still image from its Civitai page saved beside it as `<name>.preview.<ext>`, safe-for-work images first. With `-previews N`, extras are saved as `<name>.preview-2.<ext>` and so on; rename the one you want to `<name>.preview.<ext>` to make it the icon (rename its `.json` with it, or the settings stay with the old name). Files you already have get previews too, unless one is already there. Beside each preview goes `<name>.preview.json` (`.preview-N.json` for extras) with what Civitai records about how that picture was made, which Model Preview Popup shows; when the model listing carries none, the version's image gallery is checked. Previews saved before this existed get theirs with `-preview-info`: which Civitai image a picture is cannot be told from its name, so up to 16 of the model's images are downloaded again and matched byte for byte. Pictures that match none (your own, say) are counted and left alone.
 - **Other model files.** With `-local`, model files no liked model accounts for (in `checkpoints`, `loras`, `diffusion_models`, `unet`, `embeddings`, `controlnet`, `hypernetworks`, `vae`, `animatediff_models`) are checksummed once and looked up on Civitai, so they get tagged and previewed like the rest. With `-guess`, files Civitai does not know, such as your own trainings, are tagged from the base model their metadata names. Whatever is left without a base model is listed with the reason.

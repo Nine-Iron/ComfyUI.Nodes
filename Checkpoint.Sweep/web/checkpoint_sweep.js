@@ -9,9 +9,10 @@ import { app } from "../../scripts/app.js";
 // each ship a copy; whichever loads first creates it and the others register
 // into it, so all sweep nodes in a workflow share one counter (a full grid of
 // runs). Keep the copies identical and bump ENGINE_VERSION in all of them.
-const ENGINE_VERSION = 5;
+const ENGINE_VERSION = 10;
 
 function createEngine(app, previous) {
+  previous?.stop?.(); // an older engine's graph watcher
   const KINDS = { ...(previous?.KINDS ?? {}) };
   const MAX_VALUES = 1000;
   const FOLLOW = "same as model";
@@ -104,7 +105,8 @@ function createEngine(app, previous) {
   // nothing wired in, every node in the workflow that has its kind's widgets.
   function targets(node) {
     const names = kindOf(node).params.map((p) => p.target);
-    const fits = (n) => n && !kindOf(n) && names.some((name) => widget(n, name));
+    // Muted (2) or bypassed (4) nodes don't run: leave them out.
+    const fits = (n) => n && !kindOf(n) && n.mode !== 2 && n.mode !== 4 && names.some((name) => widget(n, name));
     if (isConnected(node)) {
       const found = [];
       (node.inputs ?? []).forEach((inp, i) => {
@@ -122,10 +124,12 @@ function createEngine(app, previous) {
   const keyOf = (p) => p.key ?? p.target;
 
   // Helpers a kind with its own plan()/apply()/describe() can use.
-  const H = { widget, classOf, kindOf, graphNodes, expandNumbers, isConnected, nameOf: (n) => nameOf(n), FOLLOW };
+  const H = { widget, classOf, kindOf, graphNodes, expandNumbers, expandCombo, comboOptions, targets, upstream, isConnected,
+    nameOf: (n) => nameOf(n), FOLLOW };
 
   // One node's settings: the value list of every parameter that is not off.
-  // A kind may build its own (dynamic) parameter list with plan(node, H).
+  // A kind may build its own (dynamic) parameter list with plan(node, H), and a
+  // combo parameter may pick its own values with select(node, options, H).
   function buildPlan(node) {
     const kind = kindOf(node);
     if (kind.plan) {
@@ -135,23 +139,27 @@ function createEngine(app, previous) {
       return pl;
     }
     const tgs = targets(node);
-    const params = [], errors = [];
+    const params = [], errors = [], absent = [];
     for (const p of kind.params) {
       const mode = widget(node, p.mode)?.value ?? "off";
       if (mode === "off") continue;
       if (mode === FOLLOW) { params.push({ ...p, mode }); continue; }
       const spec = widget(node, p.name)?.value ?? "";
-      if (p.kind === "combo" && tgs.length && !tgs.some((t) => widget(t, p.target))) {
-        errors.push(`${p.name}: no ${kind.noun} here has ${p.target} (set ${p.mode} to off)`);
+      if (p.kind === "combo" && !tgs.length) continue; // "no ... found" says it all
+      if (p.kind === "combo" && !tgs.some((t) => widget(t, p.target))) {
+        // ifPresent: no loader of that sort here (e.g. no checkpoint loader in a
+        // diffusion-model workflow) just leaves it out; an error only if nothing is left.
+        (p.ifPresent ? absent : errors).push(`${p.name}: no ${kind.noun} here has ${p.target} (${p.absentHint ?? `set ${p.mode} to off`})`);
         continue;
       }
-      const res = p.kind === "combo"
-        ? expandCombo(spec, comboOptions(tgs.map((t) => widget(t, p.target)).find(Boolean)))
-        : expandNumbers(spec, p.kind);
+      const opts = p.kind === "combo" ? comboOptions(tgs.map((t) => widget(t, p.target)).find(Boolean)) : null;
+      const res = p.kind !== "combo" ? expandNumbers(spec, p.kind)
+        : p.select ? p.select(node, opts, H) : expandCombo(spec, opts);
       errors.push(...res.errors.map((e) => `${p.name}: ${e}`));
       if (res.values.length) params.push({ ...p, mode, values: res.values });
-      else errors.push(`${p.name}: no values`);
+      else if (!res.errors.length) errors.push(`${p.name}: no values`);
     }
+    if (!params.length && !errors.length) errors.push(...absent);
     if (!tgs.length) errors.unshift(isConnected(node) ? `what is wired in is not a ${kind.noun}` : `no ${kind.noun} found`);
     // A target widget that rounds (ComfyUI rounds float widgets to their step
     // by default) would turn finer values into duplicates: say so.
@@ -178,7 +186,12 @@ function createEngine(app, previous) {
       .sort((a, b) => (kindOf(a).order ?? 0) - (kindOf(b).order ?? 0)
         || (a.pos?.[1] ?? 0) - (b.pos?.[1] ?? 0) || (a.pos?.[0] ?? 0) - (b.pos?.[0] ?? 0))
       .map(buildPlan);
-    const sweep = plans.filter((pl) => pl.ok).flatMap((pl) => pl.params.filter((p) => p.mode === "sweep").map((p) => ({ p, pl })));
+    // Slowest first. A parameter's own `order` can move it out of its node's
+    // place (Checkpoint Sweep's clips change fastest of all, the model slowest).
+    const rank = (s) => s.p.order ?? s.pl.kind.order ?? 0;
+    const sweep = plans.filter((pl) => pl.ok)
+      .flatMap((pl) => pl.params.filter((p) => p.mode === "sweep").map((p) => ({ p, pl })))
+      .sort((a, b) => rank(a) - rank(b));
     const total = sweep.reduce((n, s) => n * s.p.values.length, 1);
     return { plans, sweep, total };
   }
@@ -240,6 +253,12 @@ function createEngine(app, previous) {
         }
         const v = vals[p.target] === FOLLOW ? widget(t, p.follows)?.value : vals[p.target];
         if (v === undefined) continue;
+        // Loaders of different sorts list different files (Load Diffusion Model vs
+        // the GGUF loader): never give one a name it does not have.
+        if (p.kind === "combo" && !comboOptions(w).includes(v)) {
+          skipped.push(`${p.target} on #${t.id}: not in its list`);
+          continue;
+        }
         w.value = v;
         w.callback?.(v);
       }
@@ -263,6 +282,7 @@ function createEngine(app, previous) {
     const shared = gp.plans.filter((pl) => pl.ok).length > 1 ? " across all sweep nodes" : "";
     for (const n of graphNodes(graph)) {
       if (!kindOf(n)) continue;
+      try { kindOf(n).refreshUI?.(n, H); } catch (e) { console.warn("sweep: refreshUI failed", e); }
       const pl = gp.plans.find((x) => x.node === n);
       if (!pl) { setStatus(n, n.mode === 4 ? "bypassed" : n.mode === 2 ? "muted" : "off"); continue; }
       if (!pl.ok) { setStatus(n, pl.errors.join("; ") || "every setting is off"); continue; }
@@ -273,12 +293,47 @@ function createEngine(app, previous) {
     }
   }
 
+  // Watches the whole graph: any change anywhere (a widget value, bypass/mute,
+  // a node or link added or removed) refreshes every sweep node's status, run
+  // count and lists. Right after a queue it stays quiet for a moment, so what
+  // the run itself changed (the values set here, a seed's "randomize") leaves
+  // the "Ran ..." status in place.
+  const sigs = new WeakMap();
+  let quietUntil = 0;
+  function signature(graph) {
+    const parts = [];
+    for (const n of graphNodes(graph)) {
+      const vals = (n.widgets ?? []).filter((w) => !(kindOf(n) && w.name === "status")).map((w) => {
+        const v = w.value;
+        if (v === null || typeof v !== "object") return String(v);
+        try { return JSON.stringify(v); } catch { return "[object]"; }
+      });
+      parts.push(`${n.id}|${classOf(n)}|${n.mode}|${vals.join("\u0001")}`);
+    }
+    const links = graph.links;
+    parts.push((links instanceof Map ? [...links.keys()] : Object.keys(links ?? {})).join(","));
+    return parts.join("\n");
+  }
+  const watcher = setInterval(() => {
+    for (const g of new Set([app.graph, app.canvas?.graph])) {
+      if (!g || !graphNodes(g).some((n) => kindOf(n))) continue;
+      let sig;
+      try { sig = signature(g); } catch { continue; }
+      if (sig === sigs.get(g)) continue;
+      const first = !sigs.has(g);
+      sigs.set(g, sig);
+      if (!first && performance.now() >= quietUntil) previewAll(g);
+    }
+  }, 500);
+  const stop = () => clearInterval(watcher);
+
   // Once per queued prompt (the first sweep node's hook does the work for all).
   let ranThisPrompt = false;
   function beforeQueued(graph) {
     if (ranThisPrompt) return;
     ranThisPrompt = true;
     queueMicrotask(() => { ranThisPrompt = false; });
+    quietUntil = performance.now() + 1500;
     const gp = globalPlan(graph);
     if (!gp.plans.some((pl) => pl.ok)) return previewAll(graph);
     const idx = getIndex(gp);
@@ -289,6 +344,7 @@ function createEngine(app, previous) {
     for (const pl of gp.plans) {
       if (!pl.ok) { setStatus(pl.node, pl.errors.join("; ") || "every setting is off"); continue; }
       const skipped = apply(pl, vals.get(pl.node), ctx);
+      try { pl.kind.afterApply?.(pl, vals.get(pl.node), H, ctx); } catch (e) { console.warn("sweep: afterApply failed", e); }
       const tag = gp.sweep.length ? `#${idx + 1}/${gp.total} ` : "";
       const done = gp.sweep.length && next === 0 ? " (sweep done, starts over)" : "";
       setStatus(pl.node, `Ran ${tag}${describe(pl, vals.get(pl.node), true, ctx)}${done}${skipped.length ? ` [skipped: ${skipped.join(", ")}]` : ""}`);
@@ -363,7 +419,7 @@ function createEngine(app, previous) {
   // For a kind's own UI: a changed setting starts the sweep over / refreshes the preview.
   const restart = (graph) => { if (graph) { setIndex(graph, 0); later(graph); } };
 
-  return { version: ENGINE_VERSION, KINDS, setup, restart, refresh: later, H };
+  return { version: ENGINE_VERSION, KINDS, setup, restart, refresh: later, H, stop };
 }
 
 function sweepEngine(app) {
@@ -376,22 +432,303 @@ function sweepEngine(app) {
 // fill up to max_loras, with strengths) for every model of a pass.
 const HOLD = "same for every checkpoint";
 
+// ------------------------------------------------------------------ model lists
+// The checkpoints / diffusion_models text boxes are hidden and shown as a list
+// of every model the loader lists, each with a check box. "only checked" off:
+// every model is used; on: only the checked ones. Kept in
+// node.properties.modelPick[target] = {only, checked: [names]}; the hidden text
+// box gets the same selection as text, so the saved workflow shows it too.
+const LISTS = [
+  { target: "ckpt_name", spec: "checkpoints", mode: "checkpoint_mode", what: "checkpoints", noun: "checkpoint loader" },
+  { target: "unet_name", spec: "diffusion_models", mode: "diffusion_mode", what: "diffusion models", noun: "diffusion model loader" },
+  { target: "clip_name", spec: "clips", mode: "clip_mode", what: "clips", noun: "CLIP loader" },
+];
+const ROW = 20, ROWS = 8, HEAD = 24;
+const BOX_H = ROW * ROWS + 2; // the scrolling list: 8 rows, then it scrolls
+const LIST_H = HEAD + BOX_H + 8;
+const EMPTY_BOX_H = ROW + 4; // a list with no loader of its sort: one line
+const E = () => sweepEngine(app).H;
+
+function pickOf(node, L) {
+  const all = ((node.properties ??= {}).modelPick ??= {});
+  let p = all[L.target];
+  if (!p || typeof p !== "object") {
+    // First time (or a workflow from before the lists): take the text box.
+    // "*" or empty = every model; anything else = only what it names.
+    const spec = String(E().widget(node, L.spec)?.value ?? "*").trim();
+    const old = spec !== "" && spec !== "*";
+    p = all[L.target] = { only: old, checked: [] };
+    if (old) p.migrate = spec;
+  }
+  if (!Array.isArray(p.checked)) p.checked = [];
+  p.only = !!p.only;
+  return p;
+}
+
+// The names the loaders' dropdowns list (all of them: Load Diffusion Model and
+// the GGUF loader list different files).
+function optionsFor(node, L) {
+  const H = E();
+  const names = H.targets(node).flatMap((t) => H.comboOptions(H.widget(t, L.target)));
+  return [...new Set(names.filter((o) => typeof o === "string"))];
+}
+
+// The pick, with an old text-box selection turned into check marks once the
+// model names are known.
+function resolvePick(node, L, options) {
+  const p = pickOf(node, L);
+  if (p.migrate && options.length) {
+    p.checked = E().expandCombo(p.migrate, options).values;
+    delete p.migrate;
+    syncSpec(node, L);
+  }
+  return p;
+}
+
+function syncSpec(node, L) {
+  const p = pickOf(node, L);
+  const w = E().widget(node, L.spec);
+  if (w && !p.migrate) w.value = p.only ? p.checked.join(", ") : "*";
+}
+
+// For the sweep: every listed model, or only the checked ones.
+function selectModels(L) {
+  return (node) => {
+    const all = optionsFor(node, L);
+    const p = resolvePick(node, L, all);
+    if (!p.only) return { values: [...all], errors: [] };
+    const on = new Set(p.checked);
+    const values = all.filter((o) => on.has(o));
+    return { values, errors: values.length ? [] : ["nothing checked"] };
+  };
+}
+
+function listChanged(node, L) {
+  syncSpec(node, L);
+  renderList(node, L);
+  sweepEngine(app).restart(node.graph);
+}
+
+// Redraws one list if anything it shows changed; true if it did.
+function renderList(node, L) {
+  const ui = node.__modelLists?.[L.target];
+  if (!ui) return false;
+  const opts = optionsFor(node, L);
+  const p = resolvePick(node, L, opts);
+  const off = E().widget(node, L.mode)?.value === "off";
+  const sig = `${off}|${p.only}|${p.checked.join("\n")}|${opts.join("\n")}`;
+  if (sig === ui.sig) return false;
+  ui.sig = sig;
+
+  const on = new Set(p.checked);
+  ui.only.checked = p.only;
+  ui.el.style.opacity = off ? "0.45" : "1";
+  ui.el.title = off ? `${L.mode} is off: these are not changed` : "";
+  ui.count.textContent = !opts.length ? ""
+    : p.only ? `${opts.filter((o) => on.has(o)).length} of ${opts.length} checked` : `all ${opts.length} used`;
+  ui.box.style.opacity = p.only ? "1" : "0.55";
+  const boxH = opts.length ? BOX_H : EMPTY_BOX_H;
+  if (ui.h !== HEAD + boxH + 8) {
+    ui.h = HEAD + boxH + 8;
+    Object.assign(ui.box.style, { height: `${boxH}px`, maxHeight: `${boxH}px` });
+    ui.el.style.maxHeight = `${ui.h}px`;
+    const size = node.computeSize?.();
+    if (size) node.setSize([node.size?.[0] ?? size[0], size[1]]);
+  }
+
+  const scroll = ui.box.scrollTop;
+  ui.box.replaceChildren();
+  if (!opts.length) ui.box.textContent = `No ${L.noun} found.`;
+  for (const name of opts) {
+    const row = document.createElement("label");
+    Object.assign(row.style, {
+      display: "flex", alignItems: "center", gap: "4px", height: `${ROW}px`, flex: "0 0 auto",
+      padding: "0 3px", whiteSpace: "nowrap", overflow: "hidden", cursor: "pointer",
+    });
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = on.has(name);
+    cb.style.margin = "0";
+    cb.addEventListener("change", () => {
+      const cur = pickOf(node, L);
+      cur.checked = cb.checked ? [...new Set([...cur.checked, name])] : cur.checked.filter((n) => n !== name);
+      listChanged(node, L);
+    });
+    const text = document.createElement("span");
+    text.textContent = name;
+    text.title = name;
+    Object.assign(text.style, { overflow: "hidden", textOverflow: "ellipsis" });
+    row.append(cb, text);
+    ui.box.append(row);
+  }
+  ui.box.scrollTop = scroll;
+  return true;
+}
+
+function renderLists(node) {
+  let any = false;
+  for (const L of LISTS) any = renderList(node, L) || any;
+  return any;
+}
+
+function buildList(node, L) {
+  const el = document.createElement("div");
+  // Vue nodes put this in a flex wrapper that stretches its children to their
+  // content; the fixed size sits on the scrolling box itself.
+  Object.assign(el.style, {
+    display: "flex", flexDirection: "column", gap: "2px", flex: "0 0 auto", height: "auto",
+    maxHeight: `${LIST_H}px`, padding: "2px 4px", boxSizing: "border-box", overflow: "hidden",
+    font: "12px sans-serif", color: "var(--input-text, #ddd)",
+  });
+  el.addEventListener("keydown", (e) => e.stopPropagation());
+
+  const head = document.createElement("label");
+  Object.assign(head.style, {
+    display: "flex", alignItems: "center", gap: "6px", height: `${HEAD - 2}px`, flex: "0 0 auto", cursor: "pointer",
+  });
+  const only = document.createElement("input");
+  only.type = "checkbox";
+  only.style.margin = "0";
+  only.title = "Off: every model in the list is used. On: only the checked ones.";
+  only.addEventListener("change", () => { pickOf(node, L).only = only.checked; listChanged(node, L); });
+  const label = document.createElement("span");
+  label.textContent = `only checked ${L.what}`;
+  const count = document.createElement("span");
+  Object.assign(count.style, { marginLeft: "auto", opacity: "0.7" });
+  head.append(only, label, count);
+
+  const box = document.createElement("div");
+  Object.assign(box.style, {
+    flex: "0 0 auto", height: `${BOX_H}px`, maxHeight: `${BOX_H}px`, overflowY: "auto", overflowX: "hidden",
+    display: "flex", flexDirection: "column", boxSizing: "border-box", outline: "none",
+    background: "var(--comfy-input-bg, #222)", border: "1px solid var(--border-color, #444)", borderRadius: "3px",
+  });
+  // The canvas takes the mouse wheel (zoom) unless the element under the
+  // pointer is marked data-capture-wheel and holds the focus: focus the list
+  // while the pointer is over it, so the wheel scrolls it.
+  box.dataset.captureWheel = "true";
+  box.tabIndex = -1;
+  box.addEventListener("pointerenter", () => box.focus({ preventScroll: true }));
+  box.addEventListener("pointerleave", () => { if (document.activeElement === box) box.blur(); });
+  box.addEventListener("wheel", (e) => e.stopPropagation(), { passive: true });
+
+  el.append(head, box);
+  return { el, only, count, box, sig: null, h: LIST_H };
+}
+
+function setupLists(nodeType) {
+  const created = nodeType.prototype.onNodeCreated;
+  nodeType.prototype.onNodeCreated = function () {
+    const r = created?.apply(this, arguments);
+    const node = this;
+    node.__modelLists = {};
+    for (const L of LISTS) {
+      const spec = E().widget(node, L.spec);
+      const ui = buildList(node, L);
+      node.__modelLists[L.target] = ui;
+      const w = node.addDOMWidget?.(`${L.spec}_list`, "model_check_list", ui.el, {
+        serialize: false, hideOnZoom: false, getMinHeight: () => ui.h, getMaxHeight: () => ui.h,
+      });
+      if (!w) continue;
+      w.serialize = false;
+      w.serializeValue = () => undefined;
+      w.computeSize = (width) => [width, ui.h];
+      if (spec) {
+        spec.hidden = true;
+        spec.computeSize = () => [0, -4];
+        // Show the list where the text box was.
+        node.widgets.splice(node.widgets.indexOf(w), 1);
+        node.widgets.splice(node.widgets.indexOf(spec) + 1, 0, w);
+      }
+    }
+    // Set each run by the browser (which model input to pass on), and the old
+    // LoRA on/off switch (now random_loras = off): not for editing.
+    for (const name of ["active_input", "randomize_loras"]) {
+      const w = E().widget(node, name);
+      if (w) { w.hidden = true; w.computeSize = () => [0, -4]; }
+    }
+    const size = node.computeSize?.();
+    if (size) node.setSize([Math.max(node.size?.[0] ?? 0, 440, size[0]), size[1]]);
+    setTimeout(() => renderLists(node), 0);
+    return r;
+  };
+
+  // A workflow saved before the lists: take the selection from its text boxes.
+  const configure = nodeType.prototype.onConfigure;
+  nodeType.prototype.onConfigure = function (info) {
+    const r = configure?.apply(this, arguments);
+    if (!info?.properties?.modelPick && this.properties) delete this.properties.modelPick;
+    // Saved with the old switch off: that is random_loras = off now.
+    const H = E(), old = H.widget(this, "randomize_loras"), mode = H.widget(this, "random_loras");
+    if (old?.value === false && mode) { mode.value = "off"; old.value = true; }
+    for (const ui of Object.values(this.__modelLists ?? {})) ui.sig = null;
+    setTimeout(() => renderLists(this), 0);
+    return r;
+  };
+
+  // Notice loaders being added or removed, a refreshed model list, a changed mode.
+  const draw = nodeType.prototype.onDrawForeground;
+  nodeType.prototype.onDrawForeground = function () {
+    const r = draw?.apply(this, arguments);
+    const now = performance.now();
+    if (this.graph && now - (this.__listsChecked ?? 0) > 1000) {
+      this.__listsChecked = now;
+      if (renderLists(this)) sweepEngine(app).refresh(this.graph);
+    }
+    return r;
+  };
+}
+
 sweepEngine(app).KINDS.CheckpointSweep = {
   noun: "model loader",
   order: -1,
+  // Called on every refresh: the model lists follow the loaders and the modes.
+  refreshUI: (node) => { renderLists(node); },
   params: [
-    { name: "checkpoints", mode: "checkpoint_mode", target: "ckpt_name", kind: "combo" },
-    { name: "diffusion_models", mode: "diffusion_mode", target: "unet_name", kind: "combo" },
+    { name: "checkpoints", mode: "checkpoint_mode", target: "ckpt_name", kind: "combo", ifPresent: true, select: selectModels(LISTS[0]),
+      absentHint: "for Load Diffusion Model or the GGUF loader, set diffusion_mode to sweep" },
+    { name: "diffusion_models", mode: "diffusion_mode", target: "unet_name", kind: "combo", ifPresent: true, select: selectModels(LISTS[1]),
+      absentHint: "for a checkpoint loader, set checkpoint_mode to sweep" },
+    // Clips change fastest of everything swept: every clip, for each LoRA
+    // pick, for each model.
+    { name: "clips", mode: "clip_mode", target: "clip_name", kind: "combo", ifPresent: true, select: selectModels(LISTS[2]),
+      order: 1, label: "CLIP",
+      absentHint: "no CLIP loader here: wire Load CLIP into clip, or set clip_mode to off" },
   ],
+
+  // With loaders wired into model and model_2 (e.g. Load Diffusion Model and
+  // the GGUF loader): tell the server which one got this run's file, so the
+  // node passes that model on and only that loader runs.
+  afterApply(pl, vals, H) {
+    const w = H.widget(pl.node, "active_input");
+    if (!w) return;
+    let pick = 0;
+    for (const [name, num] of [["model", 1], ["model_2", 2]]) {
+      const i = (pl.node.inputs ?? []).findIndex((inp) => inp.name === name);
+      const loader = i >= 0 ? H.upstream(pl.node, i) : null;
+      if (!loader) continue;
+      const got = pl.kind.params.some((p) => p.target !== "clip_name" && vals[p.target] !== undefined
+        && H.widget(loader, p.target)?.value === vals[p.target]);
+      if (got) { pick = num; break; }
+    }
+    w.value = pick;
+    pl.node.__activeInput = pick;
+  },
 
   // The model names, then what the LoRA Sweep (if any) does across them.
   describe(pl, vals, ran, H, ctx) {
     const bits = [];
-    for (const p of pl.kind.params) if (vals[p.target] !== undefined) bits.push(String(vals[p.target]));
+    for (const p of pl.kind.params) {
+      if (vals[p.target] !== undefined) bits.push(p.label ? `${p.label} ${vals[p.target]}` : String(vals[p.target]));
+    }
     let text = bits.join(" · ") || "nothing set";
+    if (ran && pl.node.__activeInput) text += ` (via ${pl.node.__activeInput === 2 ? "model_2" : "model"})`;
     const graph = ctx?.graph ?? pl.node.graph;
     const loraOn = H.graphNodes(graph).some((n) => H.classOf(n) === "LoraSweep"
       && H.widget(n, "enabled")?.value && n.mode !== 2 && n.mode !== 4);
+    if (H.widget(pl.node, "random_loras")?.value === "off" || H.widget(pl.node, "randomize_loras")?.value === false) {
+      return text + " · LoRAs: left alone";
+    }
     const hold = H.widget(pl.node, "random_loras")?.value === HOLD;
     text += loraOn ? ` · LoRAs: ${hold ? "same pick for every checkpoint" : "new pick each run"}` : " · (no LoRA Sweep)";
     return text;
@@ -401,6 +738,8 @@ sweepEngine(app).KINDS.CheckpointSweep = {
 app.registerExtension({
   name: "CheckpointSweep",
   async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData.name === "CheckpointSweep") sweepEngine(app).setup(nodeType);
+    if (nodeData.name !== "CheckpointSweep") return;
+    sweepEngine(app).setup(nodeType);
+    setupLists(nodeType);
   },
 });
