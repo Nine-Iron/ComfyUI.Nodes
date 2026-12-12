@@ -198,5 +198,7 @@ class Krea2DepthApply:
         return (m,)
 
 
-NODE_CLASS_MAPPINGS = {"Krea2DepthApply": Krea2DepthApply}
-NODE_DISPLAY_NAME_MAPPINGS = {"Krea2DepthApply": "Krea2 Depth Apply"}
+from .save_depth import SaveDepthMap  # noqa: E402
+
+NODE_CLASS_MAPPINGS = {"Krea2DepthApply": Krea2DepthApply, "SaveDepthMap": SaveDepthMap}
+NODE_DISPLAY_NAME_MAPPINGS = {"Krea2DepthApply": "Krea2 Depth Apply", "SaveDepthMap": "Save Depth Map"}

@@ -18,7 +18,16 @@
 //  1. by its tagged name, and by Civitai's untagged name, for every version;
 //  2. by size, then SHA-256, to catch a copy saved under any other name.
 //
-// Only what is missing is downloaded. Nothing is ever overwritten.
+// Only what is missing is downloaded. Nothing is ever overwritten, except an
+// older version being replaced by its newer one (see Updates).
+//
+// Updates: every run checks the liked models of the base models it handles
+// for a version newer than the one on disk. Per model, "update" in the config
+// says what happens: "replace" (the default) downloads it and removes the
+// older version and its previews once the new file checks out (a new version
+// with the same file name takes the old one's place, so workflows keep
+// working); "keep" downloads it and keeps the older one; "never" stays with
+// the version you have.
 //
 // Setup: create an API key at https://civitai.com/user/account and either
 // export CIVITAI_TOKEN=... or put it in ~/.config/civitai/token.
@@ -60,13 +69,13 @@
 //	moflo -checksum          checksum model files with none on record (slow, once per file)
 //	moflo -checksum-only     checksum every model file and check it against the state file and Civitai
 //	moflo -base pony -checksum-only   only the Pony files (both checksum flags follow -base)
-//	moflo -latest            also fetch the newest version when you hold an older one
 //
 // The config file (~/.config/moflo/config.json) holds every flag's
 // default, which base models are downloaded (asked on the first run, and for
-// new ones), per-base previews and latest, and per base model the liked models
-// with what became of each; "download": false on one keeps it from being
-// downloaded for that base. -base picks the base models for one run instead.
+// new ones), per-base previews, and per base model the liked models with what
+// became of each; "download": false on one keeps it from being downloaded for
+// that base, and "update" says what a newer version does ("replace", "keep" or
+// "never"). -base picks the base models for one run instead.
 //
 // Build: go build -o moflo moflo.go   (standard library only)
 package main
@@ -101,7 +110,7 @@ import (
 )
 
 const (
-	version       = "2026.12.05-1" // bumped with every build handed out
+	version       = "2026.12.11-1" // bumped with every build handed out
 	userAgent     = "moflo/" + version
 	sizeSlack     = 1024             // bytes; the API reports sizes in KB
 	stallTimeout  = 2 * time.Minute  // abort a download that stops sending data
@@ -1471,14 +1480,17 @@ func (idx *index) drop(gone map[string]bool) {
 
 // removeCopy deletes one copy of a model file. Its previews and info files
 // move to the copy kept when that has none of the same kind, else they go too.
+// With keep "" (an older version a newer one replaces) they all go.
 func removeCopy(idx *index, st *stateFile, drop, keep string) (freed int64, err error) {
 	oldBase := strings.TrimSuffix(drop, filepath.Ext(drop))
 	newBase := strings.TrimSuffix(keep, filepath.Ext(keep))
 	for _, sc := range sidecars(drop) {
-		dst := newBase + strings.TrimPrefix(sc, oldBase)
-		if _, err := os.Lstat(dst); errors.Is(err, os.ErrNotExist) {
-			if os.Rename(sc, dst) == nil {
-				continue
+		if keep != "" {
+			dst := newBase + strings.TrimPrefix(sc, oldBase)
+			if _, err := os.Lstat(dst); errors.Is(err, os.ErrNotExist) {
+				if os.Rename(sc, dst) == nil {
+					continue
+				}
 			}
 		}
 		if info, err := os.Stat(sc); err == nil {
@@ -1494,7 +1506,7 @@ func removeCopy(idx *index, st *stateFile, drop, keep string) (freed int64, err 
 		return freed, err
 	}
 	if e := st.Files[idx.rel(drop)]; e != nil {
-		if k := st.Files[idx.rel(keep)]; k != nil && k.Base == "" {
+		if k := st.Files[idx.rel(keep)]; keep != "" && k != nil && k.Base == "" {
 			k.Base, k.BaseName, k.Model, k.VersionID = e.Base, e.BaseName, e.Model, e.VersionID
 		}
 		delete(st.Files, idx.rel(drop))
@@ -2440,6 +2452,25 @@ type item struct {
 	ea        bool        // Civitai has this version in early access right now
 	eaBlocked bool        // a download of it was refused before (recorded in the state file)
 	local     bool        // not a liked model: found on Civitai by its checksum (-local)
+	// A newer version to download (stGet) while an older one is on disk:
+	older    *item    // that older one, as it stands (stHave), for when the newer is not downloaded after all
+	replaces []string // older versions to remove once the new file checks out ("update": "replace")
+	swap     bool     // the new file has the older one's name: it takes its place at dest
+}
+
+// Per liked model, what a newer version than the one on disk does.
+const (
+	updReplace = "replace" // download it, remove the older one once it checks out
+	updKeep    = "keep"    // download it, keep the older one
+	updNever   = "never"   // stay with the version on disk
+)
+
+// fallBack is what becomes of a newer version that is not downloaded after
+// all: the older one on disk stays, and is handled as a file you have.
+func fallBack(it item, why string) item {
+	o := *it.older
+	o.note = joinNote(o.note, fmt.Sprintf("newer version %q not downloaded: %s", it.ver.Name, why))
+	return o
 }
 
 // final is where the model file is, or will be, once this run is done.
@@ -2463,7 +2494,6 @@ type candidate struct {
 }
 
 type planOptions struct {
-	latest   bool
 	bases    map[string]bool
 	all      bool
 	rename   bool
@@ -2474,11 +2504,25 @@ type planOptions struct {
 	// rename). Not when -base was given: then only those bases are touched.
 	offPreviews bool
 	// From the config file:
-	blocked      map[string]bool // modelKey -> "download": false for that base
-	basePreviews map[string]int  // base tag -> previews for it
-	baseLatest   map[string]bool // base tag -> latest for it
-	removing     map[string]bool // copies and leftovers this run removes first
-	links        []os.FileInfo   // files symbolic links point to: never renamed
+	blocked      map[string]bool   // modelKey -> "download": false for that base
+	basePreviews map[string]int    // base tag -> previews for it
+	update       map[string]string // modelKey -> "keep" or "never"; "replace" when not listed
+	removing     map[string]bool   // copies and leftovers this run removes first
+	links        []os.FileInfo     // files symbolic links point to: never renamed or replaced
+}
+
+// updateFor is what a newer version of this liked model does.
+func (o planOptions) updateFor(tag string, id int64) string {
+	if u := o.update[modelKey(tag, id)]; u != "" {
+		return u
+	}
+	return updReplace
+}
+
+// linked says whether a symbolic link points to the file.
+func (o planOptions) linked(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && isLinkTarget(o.links, fi)
 }
 
 // previewsFor is how many previews a file of this base model keeps.
@@ -2571,27 +2615,34 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 	res := &planResult{others: map[string]int{}, names: map[string]string{}, matched: map[string]bool{}}
 	planned := map[string]string{} // lower-case file name -> model that claimed it
 	shared := sharedNames(models)
+	var newest func(it item, target candidate, check []candidate, dir, mode string,
+		have func(localFile, candidate, string, int) item, olderAt map[string]bool) item
 
 	// evaluate decides what to do about one model for one base model.
-	// cands are that base's versions, newest first.
-	evaluate := func(m apiModel, dir string, cands []candidate) item {
+	// cands are that base's versions, newest first. mode is its "update":
+	// with "never" any version on disk will do; otherwise only the newest.
+	evaluate := func(m apiModel, dir string, cands []candidate, mode string) item {
 		target := cands[0]
 		if dir == "checkpoints" && strings.EqualFold(filepath.Ext(target.file.Name), ".gguf") {
 			dir = "diffusion_models" // GGUF models load through Unet Loader (GGUF), not as checkpoints
 		}
-		it := item{model: m, ver: target.ver, file: target.file, tag: target.tag}
-		it.images = previewImages(target.ver, cands)
+		start := item{model: m, ver: target.ver, file: target.file, tag: target.tag}
+		start.images = previewImages(target.ver, cands)
 		check := cands
-		if opt.latest || opt.baseLatest[target.tag] {
+		if mode != updNever {
 			check = cands[:1]
 		}
 		have := func(l localFile, cd candidate, how string, i int) item {
+			it := start
 			it.status, it.found = stHave, l.path
 			it.ver, it.file = cd.ver, cd.file // the version on disk, not the newest: its ids get recorded
 			it.images = previewImages(cd.ver, cands)
 			it.note = idx.rel(l.path) + how
 			if i > 0 {
 				it.note += fmt.Sprintf("; that is version %q, the newest is %q", cd.ver.Name, target.ver.Name)
+				if mode == updNever {
+					it.note += ` ("update": "never")`
+				}
 			}
 			if want := ggufHome(idx, desiredPath(l.path, cd.tag, cd.save)); !strings.EqualFold(want, l.path) {
 				it.rename = want
@@ -2602,6 +2653,90 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 			return it
 		}
 
+		// Older versions on disk, when only the newest will do (found the way
+		// steps 1 and 4 find a file). The newest of them stands in when the
+		// newer one is not downloaded after all; with "replace" they all go
+		// once it is, but only those whose checksum shows they are that
+		// version (olderAt true): a name and a size are not enough to delete.
+		var older *item
+		var olderPaths []string
+		olderAt := map[string]bool{} // path -> its checksum is the older version's
+		if len(check) < len(cands) {
+			for i, cd := range cands[1:] {
+				var hits []localFile
+				sha := cd.file.sha256()
+				for _, name := range cd.names() {
+					for _, l := range idx.byName[strings.ToLower(name)] {
+						if cd.file.bytes() != 0 && !sizeClose(l.size, cd.file.bytes()) {
+							continue
+						}
+						if want, got := cd.file.sha256(), idx.shaByPath[l.path]; want != "" && got != "" && want != got {
+							continue
+						}
+						hits = append(hits, l)
+					}
+				}
+				if sha != "" {
+					hits = append(hits, idx.byHash[sha]...)
+				}
+				for _, l := range hits {
+					if _, seen := olderAt[l.path]; seen || opt.unsure[l.path] || opt.removing[l.path] {
+						continue
+					}
+					olderAt[l.path] = sha != "" && idx.shaByPath[l.path] == sha
+					olderPaths = append(olderPaths, l.path)
+					if older == nil {
+						o := have(l, cd, "", i+1)
+						older = &o
+					}
+				}
+			}
+		}
+
+		it := newest(start, target, check, dir, mode, have, olderAt)
+		if older == nil {
+			return it
+		}
+		it.older = older
+		switch it.status {
+		case stGet:
+			var kept []string
+			for _, p := range olderPaths {
+				switch {
+				case it.swap && p == it.dest:
+				case mode != updReplace:
+					kept = append(kept, idx.rel(p))
+				case opt.linked(p):
+					kept = append(kept, idx.rel(p)+" (a link points to it)")
+				case !olderAt[p]:
+					kept = append(kept, idx.rel(p)+" (no checksum on record to be sure it is that version; -checksum makes sure)")
+				default:
+					it.replaces = append(it.replaces, p)
+				}
+			}
+			if it.swap {
+				it.note = joinNote(it.note, fmt.Sprintf("takes the place of the older version %s (same name) once it checks out", idx.rel(it.dest)))
+			}
+			if len(it.replaces) > 0 {
+				var rels []string
+				for _, p := range it.replaces {
+					rels = append(rels, idx.rel(p))
+				}
+				it.note = joinNote(it.note, "replaces the older version "+strings.Join(rels, ", ")+": removed once the new file checks out")
+			}
+			if len(kept) > 0 {
+				it.note = joinNote(it.note, "older version kept: "+strings.Join(kept, ", "))
+			}
+		case stAlone, stSkip:
+			return fallBack(it, it.note)
+		}
+		return it
+	}
+
+	// newest decides about the newest version (or, with "never", any version
+	// in check): on disk, in the way of something, or to download.
+	newest = func(it item, target candidate, check []candidate, dir, mode string,
+		have func(localFile, candidate, string, int) item, olderAt map[string]bool) item {
 		// 1. On disk under its tagged name or under Civitai's own name, anywhere
 		//    in the tree, with the size agreeing.
 		//    Where both checksums are known they must agree: an SDXL and a Pony
@@ -2626,9 +2761,28 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 		}
 		// 2. The name it would be saved under belongs to a different file.
 		//    In folder mode the same name in another base model's folder is fine.
+		//    An older version of it under that name is replaced in place, with
+		//    "replace"; "keep" cannot have both under one name.
+		swapAt := ""
 		for _, l := range idx.byName[strings.ToLower(target.tagged)] {
 			if tagMode == "folder" && !noTag(target.tag) && !strings.EqualFold(filepath.Base(filepath.Dir(l.path)), target.tag) {
 				continue
+			}
+			if sure, isOlder := olderAt[l.path]; isOlder {
+				if mode == updReplace && sure && !opt.linked(l.path) && swapAt == "" {
+					swapAt = l.path
+					continue
+				}
+				it.status = stAlone
+				switch {
+				case mode == updReplace && !sure:
+					it.note = fmt.Sprintf("%s, the older version, has the name the newer one would be saved under, and no checksum on record to be sure it is that version (-checksum makes sure)", idx.rel(l.path))
+				case mode == updReplace:
+					it.note = fmt.Sprintf("%s, the older version, has the name the newer one would be saved under, and a link points to it", idx.rel(l.path))
+				default:
+					it.note = fmt.Sprintf("%s, the older version, has the name the newer one would be saved under; \"update\": \"keep\" cannot have both (\"replace\" swaps them)", idx.rel(l.path))
+				}
+				return it
 			}
 			it.status = stAlone
 			if sizeClose(l.size, target.file.bytes()) {
@@ -2662,7 +2816,7 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 				continue
 			}
 			for _, l := range idx.all {
-				if !isModelFile(l.path) || !sizeExact(l.size, want) {
+				if _, isOlder := olderAt[l.path]; !isModelFile(l.path) || !sizeExact(l.size, want) || isOlder {
 					continue
 				}
 				if cd.file.sha256() != "" && idx.shaByPath[l.path] != "" {
@@ -2687,11 +2841,16 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 			it.status = stAlone
 			it.note = fmt.Sprintf("%q would be saved under the same name %s; only that one is downloaded", planned[key], target.tagged)
 		default:
-			planned[key] = m.Name
+			planned[key] = it.model.Name
 			it.status = stGet
 			it.dest = filepath.Join(idx.root, dir, tagSubdir(target.tag), target.tagged)
+			if swapAt != "" {
+				it.dest, it.swap = swapAt, true // where the older version is, under the same name
+			}
 			if ls := idx.byName[strings.ToLower(target.file.Name)]; len(ls) > 0 && target.tagged != target.file.Name {
-				it.note = fmt.Sprintf("%s has Civitai's name for it but is a different file (another base model's version, or another size)", idx.rel(ls[0].path))
+				if _, isOlder := olderAt[ls[0].path]; !isOlder {
+					it.note = fmt.Sprintf("%s has Civitai's name for it but is a different file (another base model's version, or another size)", idx.rel(ls[0].path))
+				}
 			}
 			if retry != "" {
 				it.note = joinNote(it.note, retry+" failed its checksum before; downloading it again")
@@ -2745,7 +2904,7 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 				res.others[tag]++ // not downloaded or renamed this run
 				res.off = append(res.off, item{model: m, ver: groups[tag][0].ver, tag: tag, status: stOff})
 				if opt.offPreviews {
-					if it := evaluate(m, dir, groups[tag]); it.status == stHave {
+					if it := evaluate(m, dir, groups[tag], updNever); it.status == stHave {
 						it.rename = "" // its base is switched off: previews only
 						it.note = joinNote(it.note, "base model switched off in the config; previews only")
 						res.items = append(res.items, it)
@@ -2764,10 +2923,14 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 				}
 			}
 			for _, set := range sets {
-				it := evaluate(m, dir, set)
+				it := evaluate(m, dir, set, opt.updateFor(tag, m.ID))
 				if it.status == stGet && opt.blocked[modelKey(tag, m.ID)] {
-					it.status, it.dest = stSkip, ""
-					it.note = "not downloaded: \"download\" is false for it in the config"
+					if it.older != nil {
+						it = fallBack(it, "\"download\" is false for it in the config")
+					} else {
+						it.status, it.dest = stSkip, ""
+						it.note = "not downloaded: \"download\" is false for it in the config"
+					}
 				}
 				res.items = append(res.items, it)
 			}
@@ -2792,8 +2955,16 @@ func settle(res *planResult, st *stateFile, idx *index, opt planOptions, from in
 			}
 		}
 	}
+	// The older version a newer one would replace is settled too: it stands
+	// in for the newer one when that is not downloaded after all.
+	var todo []*item
 	for i := from; i < len(res.items); i++ {
-		it := &res.items[i]
+		todo = append(todo, &res.items[i])
+		if o := res.items[i].older; o != nil && res.items[i].status == stGet {
+			todo = append(todo, o)
+		}
+	}
+	for _, it := range todo {
 		if it.status != stHave || it.rename == "" {
 			continue
 		}
@@ -2825,8 +2996,7 @@ func settle(res *planResult, st *stateFile, idx *index, opt planOptions, from in
 	// Previews: for every file kept or downloaded, fill the preview slots that
 	// are empty with images not already saved for it.
 	{
-		for i := from; i < len(res.items); i++ {
-			it := &res.items[i]
+		for _, it := range todo {
 			if it.status != stHave && it.status != stGet {
 				continue
 			}
@@ -2836,15 +3006,17 @@ func settle(res *planResult, st *stateFile, idx *index, opt planOptions, from in
 			if it.status == stHave {
 				current = it.found
 			}
+			// A new version taking an older one's place under the same name
+			// gets previews of its own: the older one's go with it.
 			used := map[string]bool{}
-			if e := st.Files[idx.rel(current)]; e != nil {
+			if e := st.Files[idx.rel(current)]; e != nil && !it.swap {
 				for _, u := range e.Previews {
 					used[u] = true
 				}
 			}
 			next := 0
 			for slot := 1; slot <= keep; slot++ {
-				if previewExists(current, slot) {
+				if !it.swap && previewExists(current, slot) {
 					continue
 				}
 				for next < len(it.images) && used[it.images[next].URL] {
@@ -3006,6 +3178,12 @@ func lookupLocal(ctx context.Context, c *client, idx *index, st *stateFile, res 
 	for _, it := range res.items {
 		if it.found != "" {
 			claimed[it.found] = true
+		}
+		if it.older != nil { // an older version a newer one replaces or stands beside
+			claimed[it.older.found] = true
+		}
+		for _, p := range it.replaces {
+			claimed[p] = true
 		}
 	}
 	known := map[string]bool{} // every tag the tool could have put in a name
@@ -3350,7 +3528,9 @@ func (c *client) fetch(ctx context.Context, it item, tty bool) (string, error) {
 				mismatchDetail(it, got, pr.done, resp.Header.Get("Content-Disposition")))
 		}
 	}
-	if _, err := os.Lstat(it.dest); err == nil {
+	// With swap, the older version under this name: the checked new file takes
+	// its place in one step, so the name is never missing.
+	if _, err := os.Lstat(it.dest); err == nil && !it.swap {
 		os.Remove(part) // someone else put it there meanwhile; this copy is not needed
 		return "", fmt.Errorf("%s appeared while downloading (another run?); kept that one", it.dest)
 	}
@@ -3501,9 +3681,9 @@ func sortedKeys(m map[string]bool) []string {
 //   - newBaseModels: what to do when a base model turns up in the likes for the
 //     first time: "ask", "download" or "skip";
 //   - bases: per base model, whether its versions are downloaded, optional
-//     per-base previews and latest, and the liked models the tool has met with
-//     what became of each. "download": false on a model keeps that model from
-//     being downloaded for that base.
+//     per-base previews, and the liked models the tool has met with what
+//     became of each. "download": false on a model keeps that model from
+//     being downloaded for that base; "update" says what a newer version does.
 // The tool rewrites only its own parts (names, statuses, files, help); the
 // choices are yours and are kept even when the file is edited during a run.
 
@@ -3527,6 +3707,7 @@ type confModel struct {
 	Name     string `json:"name"`
 	Type     string `json:"type,omitempty"`
 	Download bool   `json:"download"`
+	Update   string `json:"update"` // a newer version: "replace" (the default), "keep" (both) or "never"
 	Status   string `json:"status"`
 	Version  string `json:"version,omitempty"`
 	File     string `json:"file,omitempty"`
@@ -3546,7 +3727,6 @@ type confBase struct {
 	Name     string                `json:"name"`
 	Download *bool                 `json:"download"` // null: not chosen yet
 	Previews *int                  `json:"previews"`
-	Latest   *bool                 `json:"latest"`
 	Models   map[string]*confModel `json:"models"` // by Civitai model id
 }
 
@@ -3565,6 +3745,10 @@ type config struct {
 // Flags that are not settings: they steer the config itself.
 var notSettings = map[string]bool{"config": true, "print-config": true, "set-conf": true, "reconfig": true, "base": true, "version": true, "checksum-only": true}
 
+// Settings of flags that are gone, dropped from the file quietly: "latest"
+// (every run now checks for newer versions; per model "update" decides).
+var retiredSettings = []string{"latest"}
+
 // Flags that only count on the run they are typed on: they rename files that
 // ComfyUI workflows and other programs refer to by name, so they are never a
 // default. One found in the config file is dropped from it.
@@ -3573,8 +3757,9 @@ var cliOnly = map[string]bool{"rename": true, "rename-only": true, "restore-name
 var configAbout = []string{
 	"moFlo config. Flags on the command line win for that run; add -set-conf to save them here.",
 	"settings: the default of every flag (see help). newBaseModels: \"ask\", \"download\" or \"skip\", for a base model that turns up in your likes for the first time.",
-	"bases: per base model, \"download\" true or false (null: not chosen yet, asked about); \"previews\" and \"latest\" override the settings for that base (null = use the setting).",
+	"bases: per base model, \"download\" true or false (null: not chosen yet, asked about); \"previews\" overrides the setting for that base (null = use the setting).",
 	"bases.<base>.models: the liked models met so far, by Civitai model id. Set \"download\": false on one to stop it being downloaded for that base. The tool writes the rest.",
+	"bases.<base>.models.<id>.update: what a newer version than the one on disk does, checked every run: \"replace\" (download it, remove the older one and its previews once the new file checks out), \"keep\" (download it, keep both) or \"never\" (stay with the version you have).",
 }
 
 func defaultConfigPath(home string) string {
@@ -3635,8 +3820,21 @@ func (c *config) normalize() error {
 		for id, m := range b.Models {
 			if m == nil {
 				delete(b.Models, id)
+				continue
+			}
+			m.Update = strings.ToLower(strings.TrimSpace(m.Update))
+			switch m.Update {
+			case "":
+				m.Update = updReplace
+			case updReplace, updKeep, updNever:
+			default:
+				return fmt.Errorf("config %s: bases.%s.models.%s (%s): \"update\" must be \"replace\", \"keep\" or \"never\", not %q",
+					c.path, k, id, m.Name, m.Update)
 			}
 		}
+	}
+	for _, k := range retiredSettings {
+		delete(c.Settings, k)
 	}
 	c.NewBaseModels = strings.ToLower(strings.TrimSpace(c.NewBaseModels))
 	if c.NewBaseModels == "" {
@@ -3705,7 +3903,7 @@ func (c *config) importLegacy(path string) error {
 			}
 			continue
 		}
-		if notSettings[key] {
+		if notSettings[key] || slices.Contains(retiredSettings, key) {
 			continue
 		}
 		f := flag.Lookup(key)
@@ -3878,10 +4076,10 @@ func (c *config) adopt(disk *config) {
 			c.Bases[k] = db
 			continue
 		}
-		mb.Download, mb.Previews, mb.Latest = db.Download, db.Previews, db.Latest
+		mb.Download, mb.Previews = db.Download, db.Previews
 		for id, dm := range db.Models {
 			if mm := mb.Models[id]; mm != nil {
-				mm.Download = dm.Download
+				mm.Download, mm.Update = dm.Download, dm.Update
 			} else {
 				mb.Models[id] = dm
 			}
@@ -4136,6 +4334,19 @@ func (c *config) blocked() map[string]bool {
 	return out
 }
 
+// updates lists the models whose "update" is not the default, by modelKey.
+func (c *config) updates() map[string]string {
+	out := map[string]string{}
+	for k, b := range c.Bases {
+		for id, m := range b.Models {
+			if m.Update != "" && m.Update != updReplace {
+				out[k+"/"+id] = m.Update
+			}
+		}
+	}
+	return out
+}
+
 // note records what became of one liked model for one base model.
 func (c *config) note(it item, status, file string) {
 	if it.local || it.model.ID == 0 {
@@ -4148,7 +4359,7 @@ func (c *config) note(it item, status, file string) {
 	id := strconv.FormatInt(it.model.ID, 10)
 	m := b.Models[id]
 	if m == nil {
-		m = &confModel{Download: true}
+		m = &confModel{Download: true, Update: updReplace}
 		b.Models[id] = m
 	}
 	m.Name, m.Type = it.model.Name, it.model.Type
@@ -4222,6 +4433,9 @@ func (c *config) noteAll(items []item, models []apiModel, idx *index) {
 			file = idx.rel(it.found)
 		}
 		c.note(it, statusOf(it), file)
+		if it.status == stGet && it.older != nil {
+			c.note(*it.older, "on disk (an older version)", idx.rel(it.older.found))
+		}
 	}
 	liked := map[string]bool{}
 	for _, m := range models {
@@ -4303,7 +4517,6 @@ func run() int {
 		"get tagged and previewed too (the first run checksums them all, which is slow)")
 	guess := flag.Bool("guess", false, "tag model files Civitai does not know (your own trainings, files from elsewhere)\n"+
 		"by the base model their own metadata names, when it names one")
-	latest := flag.Bool("latest", false, "fetch the newest version even when an older version is on disk")
 	maxModels := flag.Int("max", 1000, "refuse to act on a likes list longer than this")
 	stateOpt := flag.String("state", "", "state file (default <models>/.moflo.json)")
 	tokenFile := flag.String("token-file", filepath.Join(home, ".config", "civitai", "token"), "file holding the API token")
@@ -4558,8 +4771,8 @@ func run() int {
 	st.LastScan = scanStart
 	st.saveOrWarn()
 
-	opt := planOptions{latest: *latest, rename: *rename, previews: *previews,
-		blocked: cfg.blocked(), basePreviews: map[string]int{}, baseLatest: map[string]bool{}}
+	opt := planOptions{rename: *rename, previews: *previews,
+		blocked: cfg.blocked(), update: cfg.updates(), basePreviews: map[string]int{}}
 	if onCLI["base"] {
 		opt.bases, opt.all = cliBases, cliAll
 	} else {
@@ -4569,9 +4782,6 @@ func run() int {
 	for k, b := range cfg.Bases { // per base model settings, unless the flag was given for this run
 		if b.Previews != nil && !onCLI["previews"] && !*renameOnly {
 			opt.basePreviews[keyTag(k)] = max(*b.Previews, 0)
-		}
-		if b.Latest != nil && !onCLI["latest"] {
-			opt.baseLatest[keyTag(k)] = *b.Latest
 		}
 	}
 	fmt.Printf("Liked models: %d\n", len(models))
@@ -4679,6 +4889,14 @@ func run() int {
 		kept := items[:0]
 		for _, it := range items {
 			if it.status == stGet {
+				if it.older != nil { // an older version is on disk: that one is handled
+					kept = append(kept, fallBack(it, "nothing is downloaded in this mode"))
+					if t := tallies[it.tag]; t != nil && !it.local {
+						t.get--
+						t.have++
+					}
+					continue
+				}
 				notOnDisk++
 				continue
 			}
@@ -4693,9 +4911,17 @@ func run() int {
 			fmt.Fprintln(os.Stderr, "\nInterrupted.")
 			return 130
 		}
+		// A newer version held back: the older one on disk stays as it is.
+		var held []item // those newer versions, for the config
+		for i, it := range items {
+			if it.status == stWait && it.older != nil {
+				held = append(held, it)
+				items[i] = fallBack(it, statusOf(it))
+			}
+		}
 		tallies = tallyBases(items) // now with what is held back
 		if !*dryRun {
-			for _, it := range items {
+			for _, it := range slices.Concat(items, held) {
 				if it.status == stWait || it.status == stGet {
 					cfg.note(it, statusOf(it), "")
 				}
@@ -5002,9 +5228,14 @@ func run() int {
 	}
 
 	var need int64
+	olderN := 0 // older versions the downloads replace
 	for _, it := range items {
 		if it.status == stGet {
 			need += it.file.bytes()
+			olderN += len(it.replaces)
+			if it.swap {
+				olderN++
+			}
 		}
 	}
 	count := printGroup("To download", items, stGet, func(it item) string {
@@ -5056,7 +5287,11 @@ func run() int {
 	if !*yes {
 		var parts []string
 		if count > 0 {
-			parts = append(parts, fmt.Sprintf("download %d model(s)", count))
+			p := fmt.Sprintf("download %d model(s)", count)
+			if olderN > 0 {
+				p += fmt.Sprintf(" (replacing %d older version(s))", olderN)
+			}
+			parts = append(parts, p)
 		}
 		if renames > 0 {
 			parts = append(parts, fmt.Sprintf("rename %d", renames))
@@ -5228,6 +5463,7 @@ func run() int {
 
 	tty := isTerminal(os.Stderr)
 	ok, done, eaNoted := 0, 0, 0
+	replaced, replacedBytes := 0, int64(0) // older versions replaced by newer ones
 	for _, it := range items {
 		if it.status != stGet {
 			continue
@@ -5275,15 +5511,50 @@ func run() int {
 		} else {
 			fmt.Println("    saved (Civitai gave no checksum to verify it against)")
 		}
+		if it.swap {
+			// The older version's previews and info files, and what the state
+			// file knew of it, went with it.
+			for _, sc := range sidecars(it.dest) {
+				os.Remove(sc)
+			}
+			delete(st.Files, idx.rel(it.dest))
+			fmt.Println("    took the place of the older version")
+			if it.older != nil {
+				cfg.note(*it.older, "replaced by version "+it.ver.Name, "")
+			}
+			replaced++
+		}
 		st.record(idx, it.dest, sum)
 		st.setBase(idx, it.dest, it, res.names[it.tag])
 		got += fetchThumbs(it)
+		for _, p := range it.replaces {
+			n, err := removeCopy(idx, st, p, "")
+			if err != nil {
+				failed = append(failed, fmt.Sprintf("remove older version %s: %v", idx.rel(p), err))
+				continue
+			}
+			replaced++
+			replacedBytes += n
+			fmt.Printf("    removed older version %s (%s)\n", idx.rel(p), human(n))
+		}
+		if len(it.replaces) > 0 && it.older != nil {
+			cfg.note(*it.older, "removed: replaced by version "+it.ver.Name, "")
+		}
+		st.saveOrWarn()
+		cfg.saveOrWarn()
 	}
 	st.saveOrWarn()
 	cfg.saveOrWarn()
 	var summary []string
 	if count > 0 {
 		summary = append(summary, fmt.Sprintf("Downloaded %d of %d model(s).", ok, count))
+	}
+	if replaced > 0 {
+		line := fmt.Sprintf("Older versions replaced: %d", replaced)
+		if replacedBytes > 0 {
+			line += fmt.Sprintf(" (%s freed)", human(replacedBytes))
+		}
+		summary = append(summary, line+".")
 	}
 	if thumbsHave+thumbsNew > 0 {
 		summary = append(summary, fmt.Sprintf("Previews saved: %d.", got))
