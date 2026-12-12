@@ -571,6 +571,27 @@ function renderLists(node) {
   return any;
 }
 
+// ComfyUI hands the wheel to the canvas (zoom) unless the element under the
+// pointer both asks for it and holds the keyboard focus, and the focus is lost
+// all the time (ticking a box re-renders the rows, the canvas takes it back).
+// Vue nodes also forward the wheel to the canvas in the capture phase, before
+// the list sees it. So catch it first, on the window, and scroll the list
+// under the pointer ourselves. Ctrl/Cmd+wheel still zooms.
+let wheelHooked = false;
+function wheelOverLists() {
+  if (wheelHooked) return;
+  wheelHooked = true;
+  window.addEventListener("wheel", (e) => {
+    if (e.ctrlKey || e.metaKey) return;
+    const box = e.target instanceof Element ? e.target.closest('[data-sweep-list="true"]') : null;
+    if (!box) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const unit = e.deltaMode === 1 ? ROW : e.deltaMode === 2 ? box.clientHeight : 1;
+    box.scrollTop += e.deltaY * unit;
+  }, { capture: true, passive: false });
+}
+
 function buildList(node, L) {
   const el = document.createElement("div");
   // Vue nodes put this in a flex wrapper that stretches its children to their
@@ -603,14 +624,10 @@ function buildList(node, L) {
     display: "flex", flexDirection: "column", boxSizing: "border-box", outline: "none",
     background: "var(--comfy-input-bg, #222)", border: "1px solid var(--border-color, #444)", borderRadius: "3px",
   });
-  // The canvas takes the mouse wheel (zoom) unless the element under the
-  // pointer is marked data-capture-wheel and holds the focus: focus the list
-  // while the pointer is over it, so the wheel scrolls it.
+  // The mouse wheel over the list scrolls it, never the canvas: see wheelOverLists.
+  box.dataset.sweepList = "true";
   box.dataset.captureWheel = "true";
-  box.tabIndex = -1;
-  box.addEventListener("pointerenter", () => box.focus({ preventScroll: true }));
-  box.addEventListener("pointerleave", () => { if (document.activeElement === box) box.blur(); });
-  box.addEventListener("wheel", (e) => e.stopPropagation(), { passive: true });
+  wheelOverLists();
 
   el.append(head, box);
   return { el, only, count, box, sig: null, h: LIST_H };

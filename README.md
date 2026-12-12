@@ -24,6 +24,7 @@ Each one works on its own, and they work well together: moFlo saves previews, th
 - [Sweeps](#sweeps)
 - [Image Recall](#image-recall)
 - [Krea2 Depth](#krea2-depth)
+- [GGUF Stream](#gguf-stream)
 - [moFlo](#moflo)
 - [HTTP routes](#http-routes)
 - [Troubleshooting](#troubleshooting)
@@ -31,7 +32,7 @@ Each one works on its own, and they work well together: moFlo saves previews, th
 
 ## Requirements
 
-- **ComfyUI pieces:** a recent ComfyUI with the new frontend (the Model Library sidebar and DOM widgets). Nothing else to install: they use only the Python standard library and what ComfyUI already ships.
+- **ComfyUI pieces:** a recent ComfyUI with the new frontend (the Model Library sidebar and DOM widgets). Nothing else to install: they use only the Python standard library and what ComfyUI already ships. The exception is GGUF Stream, which needs [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) installed.
 - **moFlo:** Go 1.21 or later to build it (standard library only), and a Civitai API key.
 
 ## Install
@@ -48,6 +49,7 @@ cp -r Model.Preview.Popup ~/ComfyUI/custom_nodes/
 cp -r Checkpoint.Sweep Sampler.Sweep Lora.Sweep ~/ComfyUI/custom_nodes/
 cp -r Image.Recall Tagged.Image.Saver Lora.Tag.Picker ~/ComfyUI/custom_nodes/   # the Image Recall subgraph uses all three
 cp -r Krea2.Depth         ~/ComfyUI/custom_nodes/
+cp -r GGUF.Stream         ~/ComfyUI/custom_nodes/   # needs ComfyUI-GGUF too
 ```
 
 To pick up updates with a `git pull`, symlink instead of copying:
@@ -434,14 +436,25 @@ Best inputs are photos and renders with real perspective. Flat illustrations giv
 
 ### Save Depth Map
 
-Saves depth maps as `depth_00001.png`, `depth_00002.png`, ... in `output/depth/` (the `folder` input), and never saves the same map twice. It keeps its own list, `depth_maps.json`, in that folder. Each entry holds the file name, a hash of the map's pixels, its size, and the image file it was made from, with that file's hash, found by following the links upstream to the Load Image node.
+Saves depth maps as `depth_00001.png`, `depth_00002.png`, ... in `output/depth/` (the `folder` input), and never saves the same map twice. It keeps its own list in `user/krea2_depth/depth_maps.json`, outside the output folder, so a tool that empties the output folder (zipping it up and deleting the files) leaves the list alone. The list has one section per save folder. Each entry holds the file name, a hash of the map's pixels, its size, and the image file it was made from, with that file's hash, found by following the links upstream to the Load Image node.
 
-- A map is **not saved** if its pixels match a map on the list, or if it comes from the same source image (same content, same size). The node shows the earlier file instead, and the console says `already saved as depth_00012.png`.
-- If that earlier file has been deleted, the map is saved again.
-- **save_anyway** (off by default) saves it regardless, under the next number, every time you queue.
-- The number keeps counting across restarts. The next one is one past the highest of the list's counter and the `depth_N` files already in the folder, so deleting the list doesn't reuse numbers.
+- A map is **not saved** if its pixels match a map on the list, or if it comes from the same source image (same content, same size). The console says `already saved as depth_00012.png`, and the node shows the earlier file, or a temporary preview if that file has since been moved or deleted.
+- **save_all** (off by default) saves it regardless, under the next number, every time you queue.
+- The number keeps counting across restarts and emptied folders. The next one is one past the highest of the list's counter and the `depth_N` files in the folder.
+- Older versions kept the list in the save folder. The first save moves it to the new place and removes it from the output folder.
 
 Outputs: the images (passed through) and the file name, so it can sit in the middle of a chain.
+
+## GGUF Stream
+
+One node, **Unet Loader (GGUF, streaming)**, a drop-in for ComfyUI-GGUF's **Unet Loader (GGUF)** that loads the model so ComfyUI streams it from disk a layer at a time, as it does for safetensors models.
+
+ComfyUI's dynamic VRAM loading keeps a safetensors model's weights in the file and copies each layer to the GPU only while it runs, so a 12 GB model runs on an 8 GB machine. ComfyUI-GGUF's loader doesn't take part in that: it loads the whole GGUF, so a GGUF bigger than free memory stalls the machine in swap. This node maps the GGUF the way ComfyUI maps a safetensors file and keeps the quantized blocks as they are in the file. Each layer is dequantized on the GPU right before it runs.
+
+- **Use:** pick the file in `unet_name` (the same `.gguf` list as Unet Loader (GGUF)) and wire `MODEL` on as usual. Checkpoint Sweep sweeps it like any other diffusion model loader: wire it into the sweep's `model_2`, next to Load Diffusion Model in `model`.
+- **Formats:** every quant ComfyUI-GGUF can dequantize (Q4_0, Q8_0, Q4_K, Q6_K, ...), plus F32, F16 and BF16 tensors.
+- **LoRAs:** work on Q4_0 and Q8_0 files. When ComfyUI keeps a LoRA-patched layer on the GPU, it rounds the patched weights back to the file's format. Rounding is stochastic, so the LoRA's effect is kept on average rather than lost to 4-bit rounding. Other quants refuse a LoRA with a message (use Unet Loader (GGUF) for those).
+- **Needs:** ComfyUI-GGUF installed (its dequantizers are used) and dynamic VRAM on, which is ComfyUI's default. With `--disable-dynamic-vram`, the model is loaded whole, as with ComfyUI-GGUF's loader.
 
 ## moFlo
 
