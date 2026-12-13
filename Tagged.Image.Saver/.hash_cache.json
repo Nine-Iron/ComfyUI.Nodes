@@ -53,5 +53,25 @@
   "size": 469423778,
   "mtime": 1794332353.615146,
   "v3": "9ba14a7f6f669ceafa5f9dcee9f69079e3e705f24742cdd929d779dbef5bfce1"
+ },
+ "/home/jetson/ComfyUI/models/diffusion_models/krea2/kroma.safetensors": {
+  "size": 12829199858,
+  "mtime": 1796969903.4598548,
+  "v2": "13e9e94cc8b2ca7bd4b40bdd93deb7fca078326446f922a76cae44cfc7f584de"
+ },
+ "/home/jetson/ComfyUI/models/loras/krea2/tmc-krea2-v2.safetensors": {
+  "size": 114325288,
+  "mtime": 1796375906.637641,
+  "v3": "8688adb81d63d20eb904c942c3efa3887775928827292f02353741919a0927b3"
+ },
+ "/home/jetson/ComfyUI/models/loras/krea2/Huge natural breasts for Krea2 V1.safetensors": {
+  "size": 228588904,
+  "mtime": 1795989722.2658587,
+  "v3": "65662c5f233924a86ac7a9c52eb5dc6e8eb025e9a611f0f6fc4267b75e17f5bb"
+ },
+ "/home/jetson/ComfyUI/models/loras/krea2/penis_size_krea2_v2_loraholic.safetensors": {
+  "size": 21486616,
+  "mtime": 1796300652.3746612,
+  "v3": "3031ad082790548f9015764d64f419cd9cd77983b8981733ac170ac386abd04f"
  }
 }

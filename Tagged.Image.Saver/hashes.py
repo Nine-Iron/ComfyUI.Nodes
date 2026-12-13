@@ -14,6 +14,17 @@ For each image it writes <image dir>/CivitAI-metas/stripped-<name>: same pixels,
 workflow / prompt / other metadata, only a 'parameters' line with Steps, Model,
 Model hash and Lora hashes. The original PNG is left untouched.
 
+Upscaled (or otherwise reworked) images that lost the model and LoRA info get it
+back from the image they were made from:
+    python hashes.py --models M --from original.png upscaled.png
+    python hashes.py --models M --originals DIR upscaled.png [more.png ...]
+--originals finds each one's original under DIR by comparing the pictures. This writes
+<upscaled dir>/CivitAI-metas/meta-<name>: the upscaled image with all its own
+metadata, plus whatever generation info it lacks from the original (prompt, model,
+LoRAs, sampler, steps, seed, hashes). Size, denoise and hires/upscale settings are
+never taken from the original, and the original's workflow is not copied. The
+stripped-<name> copy for Civitai is written from it as usual.
+
 Depth models get no hash (see HASH_SKIP): the depth ControlNet-LoRA and depth
 estimators such as Depth Anything. They shaped the image but aren't what it was made
 with, so the post links only to the checkpoint and style LoRAs. --skip REGEX adds more.
@@ -309,9 +320,9 @@ def params_from_graph(graph_json, prompt_override=None, filename=None):
     return pos, neg, info
 
 
-def fix_png(path, index, prompt_override=None, skip=()):
-    """Write <dir>/CivitAI-metas/stripped-<name> holding only the Civitai linking data.
-    The original file is never modified."""
+def fix_png(path, index, prompt_override=None, skip=(), out=None):
+    """Write <dir>/CivitAI-metas/stripped-<name> (or `out`) holding only the Civitai
+    linking data. The original file is never modified."""
     data = open(path, "rb").read()
     fields = {}
     for at, ctype, body, size in _chunks(data):
@@ -344,14 +355,251 @@ def fix_png(path, index, prompt_override=None, skip=()):
     if new is None:
         print(f"{path}: no model or LoRA hash found; nothing to link, no copy written")
         return
-    out_dir = os.path.join(os.path.dirname(os.path.abspath(path)), "CivitAI-metas")
-    os.makedirs(out_dir, exist_ok=True)
-    out = os.path.join(out_dir, "stripped-" + os.path.basename(path))
+    if out is None:
+        out_dir = os.path.join(os.path.dirname(os.path.abspath(path)), "CivitAI-metas")
+        os.makedirs(out_dir, exist_ok=True)
+        out = os.path.join(out_dir, "stripped-" + os.path.basename(path))
     tmp = out + ".tmp"
     with open(tmp, "wb") as fh:
         fh.write(strip_png(data, new))
     os.replace(tmp, out)
     print(f"{path} -> {out}\n  {new}")
+
+
+# --- --from: give a reworked image the original's generation info -----------
+# Never taken from the original: they describe the resize/upscale, not the generation.
+RESIZE_SETTING = r"^(Size|Denoising strength|Hires .*|Upscale.*|Upscaler.*|.*upscale.*)$"
+RESIZE_FIELD = ("Size", "Denoise")
+GRAPH_CHUNKS = ("prompt", "workflow")       # the upscale's own graph stays its own
+SAVER_FIELDS = ("Prompt", "Negative", "Model", "Checkpoint", "Sampler", "Scheduler", "Steps",
+                "CFG", "Seed", "Guidance", "Lora", "VAE")
+
+
+def _text_fields(data):
+    out = {}
+    for _, ctype, body, _ in _chunks(data):
+        if ctype in (b"tEXt", b"iTXt", b"zTXt"):
+            kv = _read_text(ctype, body)
+            if kv:
+                out[kv[0]] = kv[1]
+    return out
+
+
+def split_params(params):
+    """A1111 text -> (prompt, negative, [(key, value), ...]) with quoted values kept whole."""
+    import re
+    lines = params.strip("\n").split("\n")
+    settings = []
+    if lines and re.match(r"^\s*Steps: ", lines[-1]):
+        last = lines.pop()
+        settings = [(m.group(1).strip(), m.group(2).strip()) for m in
+                    re.finditer(r'\s*([^:,"]+?):\s*("(?:[^"\\]|\\.)*"|[^,]*)\s*(?:,|$)', last) if m.group(1).strip()]
+    text = "\n".join(lines)
+    prompt, _, negative = text.partition("Negative prompt: ")
+    return prompt.strip(), negative.strip(), settings
+
+
+def join_params(prompt, negative, settings):
+    lines = [prompt] if prompt else []
+    if negative:
+        lines.append("Negative prompt: " + negative)
+    if settings:
+        lines.append(", ".join(f"{k}: {v}" for k, v in settings if v))
+    return "\n".join(lines)
+
+
+def _params_of(path, data, fields):
+    """The image's A1111 text, rebuilt from the saver fields or the ComfyUI graph if need be."""
+    params = fields.get("parameters") or params_from_fields(fields)
+    if params is None and "prompt" in fields:
+        try:
+            got = params_from_graph(fields["prompt"], None, path)
+        except Exception:
+            got = None
+        if got:
+            import sys
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import pathbuilder as pb
+            pos, neg, info = got
+            w, h = struct.unpack(">II", data[16:24])
+            built = pb.build_metadata(info, w, h, pos, neg)
+            for k, v in built.items():
+                fields.setdefault(k, v)
+            params = built.get("parameters")
+    return params
+
+
+def _lora_entries(value):
+    v = value.strip().strip('"')
+    return [p.strip() for p in v.split(",") if p.strip()]
+
+
+def merge_meta(orig_path, up_path, index):
+    """(up_data, {text key: value}) where the upscaled image's text is kept and
+    everything missing is filled in from the original. Returns None with a message
+    when the original has nothing to give."""
+    import re
+    od, ud = open(orig_path, "rb").read(), open(up_path, "rb").read()
+    of, uf = _text_fields(od), _text_fields(ud)
+    op = _params_of(orig_path, od, of)
+    if not op and not any(of.get(k) for k in ("Model", "Lora")):
+        print(f"{orig_path}: no generation info to copy (no 'parameters', saver fields or sampler graph)")
+        return None
+    up = _params_of(up_path, ud, dict(uf))
+    o_prompt, o_neg, o_set = split_params(op or "")
+    u_prompt, u_neg, u_set = split_params(up or "")
+    w, h = struct.unpack(">II", ud[16:24])
+
+    settings = list(u_set)
+    have = {k for k, _ in settings}
+    added = []
+    for k, v in o_set:
+        if k in have or re.match(RESIZE_SETTING, k, re.I):
+            continue
+        if k == "Lora hashes":
+            continue                        # merged below
+        settings.append((k, v)); have.add(k); added.append(k)
+    # LoRA hashes: the upscaled image's own, plus the original's not already there.
+    o_lh = dict((e.split(":")[0].strip(), e) for e in _lora_entries(dict(o_set).get("Lora hashes", "")))
+    u_lh = dict((e.split(":")[0].strip(), e) for e in _lora_entries(dict(settings).get("Lora hashes", "")))
+    new_lh = [e for n, e in o_lh.items() if n not in u_lh]
+    if new_lh:
+        merged = '"' + ", ".join(list(u_lh.values()) + new_lh) + '"'
+        settings = [(k, v) for k, v in settings if k != "Lora hashes"] + [("Lora hashes", merged)]
+        added.append("Lora hashes")
+    if "Size" not in have:
+        settings.insert(min(len(settings), 5), ("Size", f"{w}x{h}"))
+
+    # Hashes the original never had: compute them from --models.
+    keys = dict(settings)
+    model = keys.get("Model")
+    if model and "Model hash" not in keys and model in index and not skipped(model):
+        settings.insert([k for k, _ in settings].index("Model") + 1, ("Model hash", model_hash(index[model])))
+        added.append("Model hash")
+    lora_field = uf.get("Lora") or of.get("Lora") or ""
+    names = [l.split(":")[0].strip() for l in lora_field.split(",") if l.strip()]
+    hashed = {e.split(":")[0].strip() for e in _lora_entries(dict(settings).get("Lora hashes", ""))}
+    extra = hash_fields(None, [(n, index.get(n)) for n in names if n not in hashed and not skipped(n)])
+    if extra.get("Lora hashes"):
+        cur = _lora_entries(dict(settings).get("Lora hashes", ""))
+        merged = '"' + ", ".join(cur + _lora_entries(extra["Lora hashes"])) + '"'
+        settings = [(k, v) for k, v in settings if k != "Lora hashes"] + [("Lora hashes", merged)]
+        added.append("Lora hashes (computed)")
+
+    plain = re.sub(r"\s*<lora:[^>]+>", "", u_prompt or o_prompt).strip()
+    prompt = u_prompt or o_prompt
+    if "<lora:" not in prompt:
+        tags = " ".join(re.findall(r"<lora:[^>]+>", o_prompt))
+        prompt = " ".join(t for t in (prompt, tags) if t)
+    negative = u_neg or o_neg
+    text = {"parameters": join_params(prompt, negative, settings)}
+    if not u_prompt and o_prompt:
+        added.insert(0, "prompt")
+    # The saver's separate fields, for the ones the upscaled image lacks: read off the
+    # merged settings, so they always agree with 'parameters'.
+    keys = dict(settings)
+    same_model = not keys.get("Model") or keys.get("Model") == of.get("Model", dict(o_set).get("Model"))
+    from_merged = {"Prompt": plain, "Negative": negative, "Model": keys.get("Model"),
+                   "Checkpoint": of.get("Checkpoint") if same_model else None,
+                   "Sampler": keys.get("Sampler"), "Scheduler": keys.get("Schedule type"),
+                   "Steps": keys.get("Steps"), "CFG": keys.get("CFG scale"), "Seed": keys.get("Seed"),
+                   "Guidance": keys.get("Distilled CFG Scale"), "VAE": keys.get("VAE"),
+                   "Lora": of.get("Lora")}
+    if any(uf.get(k) for k in SAVER_FIELDS):   # only for images that use the saver's fields
+        for k in SAVER_FIELDS:
+            if not uf.get(k) and from_merged.get(k):
+                text[k] = from_merged[k]
+    elif any(of.get(k) for k in SAVER_FIELDS):  # none at all: give it the whole set
+        text.update({k: v for k, v in from_merged.items() if v})
+    added += [k for k in text if k != "parameters"]
+    return ud, text, sorted(set(added), key=added.index)
+
+
+def write_merged(up_path, ud, text):
+    """<dir>/CivitAI-metas/meta-<name>: the upscaled PNG's chunks, its 'parameters'
+    replaced by the merged one and the missing saver fields added. Returns the path."""
+    out = [ud[:8]]
+    for at, ctype, body, size in _chunks(ud):
+        kv = _read_text(ctype, body) if ctype in (b"tEXt", b"iTXt", b"zTXt") else None
+        if kv and kv[0] == "parameters":
+            continue
+        if ctype == b"IEND":
+            for k, v in text.items():
+                out.append(_text_chunk(k, v))
+        out.append(ud[at:at + size])
+    out_dir = os.path.join(os.path.dirname(os.path.abspath(up_path)), "CivitAI-metas")
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "meta-" + os.path.basename(up_path))
+    with open(path + ".tmp", "wb") as fh:
+        fh.write(b"".join(out))
+    os.replace(path + ".tmp", path)
+    return path
+
+
+# Finding an upscaled image's original by the picture itself.
+def _signature(path):
+    from PIL import Image
+    with Image.open(path) as im:
+        w, h = im.size
+        im.draft("L", (64, 64))
+        return w / h, list(im.convert("L").resize((24, 24), Image.BILINEAR).getdata())
+
+
+def find_original(up_path, pool):
+    """The PNG in pool (path -> (aspect, pixels)) that looks like up_path, or None."""
+    try:
+        aspect, sig = _signature(up_path)
+    except Exception as e:
+        print(f"{up_path}: can't read it ({e})")
+        return None
+    scored = []
+    for p, (a, s) in pool.items():
+        if os.path.samefile(p, up_path) or abs(a - aspect) / aspect > 0.02:
+            continue
+        scored.append((sum(abs(x - y) for x, y in zip(sig, s)) / len(sig), p))
+    scored.sort()
+    if not scored or scored[0][0] > 10:
+        print(f"{up_path}: no original under --originals looks like it"
+              + (f" (closest {scored[0][1]}, difference {scored[0][0]:.1f})" if scored else
+                 " (none with the same shape; cropped or outpainted? use --from)"))
+        return None
+    close = [p for d, p in scored if d - scored[0][0] < 1.5]
+    if len(close) > 1:
+        # Copies of one picture (a stripped copy next to the original, say): take the
+        # one carrying the most text. Different pictures that look alike: ask.
+        diff = lambda p, q: sum(abs(x - y) for x, y in zip(pool[p][1], pool[q][1])) / len(pool[p][1])
+        if any(diff(close[0], q) > 0.5 for q in close[1:]):
+            print(f"{up_path}: two originals look alike ({close[0]}, {close[1]}); use --from to pick")
+            return None
+        info = lambda p: sum(len(v) for v in _text_fields(open(p, "rb").read()).values())
+        close.sort(key=info, reverse=True)
+    return close[0]
+
+
+def originals_pool(dirs):
+    pool = {}
+    for d in dirs:
+        for dirpath, dirnames, files in os.walk(d):
+            dirnames[:] = [x for x in dirnames if x != "CivitAI-metas"]
+            for f in files:
+                if f.lower().endswith(".png"):
+                    p = os.path.join(dirpath, f)
+                    try:
+                        pool[p] = _signature(p)
+                    except Exception:
+                        pass
+    return pool
+
+
+def copy_from(orig, up, index, skip=()):
+    got = merge_meta(orig, up, index)
+    if not got:
+        return
+    ud, text, added = got
+    out = write_merged(up, ud, text)
+    print(f"{up}\n  from {orig}\n  -> {out}\n  added: {', '.join(added) or 'nothing (it had it all)'}")
+    fix_png(out, index, None, skip,
+            out=os.path.join(os.path.dirname(out), "stripped-" + os.path.basename(up)))
 
 
 if __name__ == "__main__":
@@ -364,10 +612,29 @@ if __name__ == "__main__":
     ap.add_argument("--skip", action="append", default=[], metavar="REGEX",
                     help="also give no hash to models/LoRAs whose name matches (repeatable); "
                          "depth ControlNet-LoRAs and depth estimators are always skipped")
-    ap.add_argument("pngs", nargs="+")
+    ap.add_argument("--from", dest="pairs", nargs=2, action="append", default=[],
+                    metavar=("ORIGINAL", "UPSCALED"),
+                    help="copy ORIGINAL's generation info (prompt, model, LoRAs, hashes) into a copy of "
+                         "UPSCALED, keeping UPSCALED's size, denoise and upscale settings (repeatable)")
+    ap.add_argument("--originals", action="append", default=[], metavar="DIR",
+                    help="the PNGs given are upscaled: find each one's original under DIR "
+                         "(searched recursively) by comparing the pictures, then copy as --from does")
+    ap.add_argument("pngs", nargs="*")
     a = ap.parse_args()
+    if not a.pngs and not a.pairs:
+        ap.error("give PNGs, or --from ORIGINAL UPSCALED")
     idx = {}
     for root in a.models:
         idx.update({k: v for k, v in _index_models(root).items() if k not in idx})
-    for p in a.pngs:
-        fix_png(p, idx, a.prompt, a.skip)
+    for orig, up in a.pairs:
+        copy_from(orig, up, idx, a.skip)
+    if a.originals:
+        pool = originals_pool(a.originals)
+        print(f"{len(pool)} PNGs under --originals")
+        for p in a.pngs:
+            orig = find_original(p, pool)
+            if orig:
+                copy_from(orig, p, idx, a.skip)
+    else:
+        for p in a.pngs:
+            fix_png(p, idx, a.prompt, a.skip)
