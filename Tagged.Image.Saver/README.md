@@ -73,6 +73,33 @@ exiftool -csv -Model -Lora -Seed -r output/ > runs.csv
 - `essentials`: the fields only. Smallest file. ComfyUI can't reload the workflow from the image.
 - `full (ComfyUI default)`: the fields plus ComfyUI's API graph and workflow. The positive text is stored as `Positive` here, because exiftool also shows ComfyUI's graph as `Prompt`.
 
+## Civitai copies (hashes.py)
+
+Civitai links a post to the checkpoint and LoRA pages only through their hashes. `hashes.py` writes a copy of each image to `CivitAI-metas/stripped-<name>` next to it. The copy has the same pixels and only the line Civitai needs (Steps, Model, Model hash, Lora hashes). The images you give it are never changed.
+
+```sh
+python hashes.py --models ~/ComfyUI/models image.png [more.png ...]
+```
+
+### Upscaled images that lost the model and LoRAs
+
+An upscale (or any rework) often comes out without the original's model and LoRA info. Copy it back from the original:
+
+```sh
+# you know which original goes with which upscale
+python hashes.py --models ~/ComfyUI/models --from original.png upscaled.png [--from o2.png u2.png ...]
+# let it find the originals: it compares the pictures (same shape, any size)
+python hashes.py --models ~/ComfyUI/models --originals ~/ComfyUI/input upscaled/*.png
+```
+
+For each upscaled image this writes two files to `CivitAI-metas/` next to it:
+- `meta-<name>`: the upscaled image, with all of its own metadata kept and whatever it lacks added from the original: prompt, negative, model, LoRAs, sampler, steps, seed, VAE, and the model and LoRA hashes (worked out from `--models` when the original had none).
+- `stripped-<name>`: the Civitai copy, as above, made from `meta-<name>`.
+
+Nothing about the resize is taken from the original. The upscale keeps its own `Size` (or gets its real pixel size), denoise, hires/upscaler settings, and its own workflow. A value the upscaled image already has is never replaced, so if the upscale pass recorded its own steps or seed, those stay.
+
+`--originals` skips an image when no original has the same shape (a crop or an outpaint: use `--from` for those), or when two different pictures match equally well. Identical copies of one picture, such as an earlier `stripped-` copy, count as one, and the copy with the most info is used.
+
 ## Model panel
 
 With `model_panel` on, the saved PNG is wider. A black panel is added on the right that lists:
