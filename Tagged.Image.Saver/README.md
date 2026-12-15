@@ -86,17 +86,25 @@ python hashes.py --models ~/ComfyUI/models image.png [more.png ...]
 An upscale (or any rework) often comes out without the original's model and LoRA info. Copy it back from the original:
 
 ```sh
+# an upscale made in ComfyUI from a Load Image node: nothing extra needed
+python hashes.py --models ~/ComfyUI/models upscaled.png
 # you know which original goes with which upscale
 python hashes.py --models ~/ComfyUI/models --from original.png upscaled.png [--from o2.png u2.png ...]
-# let it find the originals: it compares the pictures (same shape, any size)
-python hashes.py --models ~/ComfyUI/models --originals ~/ComfyUI/input upscaled/*.png
+# let it find the originals in a folder (searched with its subfolders)
+python hashes.py --models ~/ComfyUI/models --originals ~/pictures upscaled/*.png
 ```
+
+How it finds the original:
+1. **By name.** An upscale workflow records the file its Load Image node loaded. If the image has no model info of its own, that file is looked up in ComfyUI's `input` folder (next to `--models`) and in the `--originals` folders.
+2. **By picture** (with `--originals`). Among PNGs of the same shape that say which model made them, it picks the one that looks like the upscale. Files without model info are never picked, so a plain copy of the upscale doesn't count.
 
 For each upscaled image this writes two files to `CivitAI-metas/` next to it:
 - `meta-<name>`: the upscaled image, with all of its own metadata kept and whatever it lacks added from the original: prompt, negative, model, LoRAs, sampler, steps, seed, VAE, and the model and LoRA hashes (worked out from `--models` when the original had none).
 - `stripped-<name>`: the Civitai copy, as above, made from `meta-<name>`.
 
 Nothing about the resize is taken from the original. The upscale keeps its own `Size` (or gets its real pixel size), denoise, hires/upscaler settings, and its own workflow. A value the upscaled image already has is never replaced, so if the upscale pass recorded its own steps or seed, those stay.
+
+The first time a model or LoRA is checksummed it prints `hashing <name> ...`: a 12 GB model takes about a minute, and the result is cached after that.
 
 `--originals` skips an image when no original has the same shape (a crop or an outpaint: use `--from` for those), or when two different pictures match equally well. Identical copies of one picture, such as an earlier `stripped-` copy, count as one, and the copy with the most info is used.
 

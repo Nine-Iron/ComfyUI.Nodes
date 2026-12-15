@@ -10,6 +10,7 @@ Small tools for working with models and prompts in [ComfyUI](https://github.com/
 | [`Checkpoint.Sweep/`, `Sampler.Sweep/`, `Lora.Sweep/`](#sweeps) | Custom nodes | Change the checkpoint, sampler settings or LoRA strengths on every run of a batch, through every combination or at random. |
 | [`Image.Recall/`](#image-recall) | Custom nodes + subgraph | Drop an image anywhere: a subgraph reloads the checkpoint, LoRAs, prompts and settings it was made with, lists them for editing, and outpaints, upscales, or both. |
 | [`Krea2.Depth/`](#krea2-depth) | Custom nodes | Runs the Krea-2 depth ControlNet-LoRA on ComfyUI's built-in Krea-2, so a generation follows the 3D layout of an image you give it. Save Depth Map saves numbered depth maps and never the same one twice. |
+| [`Queue.Editor/`](#queue-editor) | Sidebar tab + frontend-only node | Lists the running job and every waiting job. Change a waiting job's settings (seed, steps, prompt, checkpoint...), add or remove LoRAs, drag jobs into a new order, duplicate or delete them, or set one value on all of them. |
 | [`moFlo/`](#moflo) | Command-line tool (Go) | Downloads the models you have liked on Civitai, with preview images, skipping anything you already have. |
 
 Each one works on its own, and they work well together: moFlo saves previews, their generation settings, and base-model tags in the layout Model Preview Popup reads, and LoRA Tag Picker reads the tags inside the LoRAs it downloads.
@@ -25,6 +26,7 @@ Each one works on its own, and they work well together: moFlo saves previews, th
 - [Image Recall](#image-recall)
 - [Krea2 Depth](#krea2-depth)
 - [GGUF Stream](#gguf-stream)
+- [Queue Editor](#queue-editor)
 - [moFlo](#moflo)
 - [HTTP routes](#http-routes)
 - [Troubleshooting](#troubleshooting)
@@ -50,6 +52,7 @@ cp -r Checkpoint.Sweep Sampler.Sweep Lora.Sweep ~/ComfyUI/custom_nodes/
 cp -r Image.Recall Tagged.Image.Saver Lora.Tag.Picker ~/ComfyUI/custom_nodes/   # the Image Recall subgraph uses all three
 cp -r Krea2.Depth         ~/ComfyUI/custom_nodes/
 cp -r GGUF.Stream         ~/ComfyUI/custom_nodes/   # needs ComfyUI-GGUF too
+cp -r Queue.Editor        ~/ComfyUI/custom_nodes/
 ```
 
 To pick up updates with a `git pull`, symlink instead of copying:
@@ -456,6 +459,47 @@ ComfyUI's dynamic VRAM loading keeps a safetensors model's weights in the file a
 - **LoRAs:** work on Q4_0 and Q8_0 files. When ComfyUI keeps a LoRA-patched layer on the GPU, it rounds the patched weights back to the file's format. Rounding is stochastic, so the LoRA's effect is kept on average rather than lost to 4-bit rounding. Other quants refuse a LoRA with a message (use Unet Loader (GGUF) for those).
 - **Needs:** ComfyUI-GGUF installed (its dequantizers are used) and dynamic VRAM on, which is ComfyUI's default. With `--disable-dynamic-vram`, the model is loaded whole, as with ComfyUI-GGUF's loader.
 
+## Queue Editor
+
+Shows what is in the queue and lets you change the jobs that are still waiting. ComfyUI itself can only delete a queued job.
+
+**Open it** either way; both show the same list:
+
+- **Sidebar:** click the **Queue Editor** icon (sliders) in the left sidebar.
+- **Node:** double-click an empty part of the canvas, type `Queue Editor`, and press Enter (or right-click the canvas → **Add Node** → **utils** → **Queue Editor**). The node is only a panel: it is never sent with a run, and it does nothing to the workflow it sits in.
+
+**Each row** is one job: `▶` for the one running (with a progress bar), then `#1`, `#2`... in the order they will run. The row shows the time it was queued, the checkpoint, LoRAs, seed, steps, cfg, sampler/scheduler and size, and under that the start of the positive prompt. Hover the summary for the full LoRA list.
+
+To **reorder**, drag a waiting job by its grip `⠿` (left end of the row) and drop it where it should run. A green line shows where it will land. Drag near the top or bottom edge of the list to scroll it.
+
+| Button | What it does |
+| --- | --- |
+| `⤒` | Move the job to the front, so it runs next |
+| `⧉` | Add a copy right after it (a copy of the running job goes to the front) |
+| `⧉🎲` | The same, with a new random seed in every `seed` / `noise_seed` |
+| `✕` | Delete the job |
+| `Edit` | Open its settings (below) |
+| `Cancel` | On the running job: stop it |
+
+**Edit** lists the job's settings grouped by node, under each node's title:
+
+- **Key fields** shows seeds, steps, cfg, sampler, scheduler, denoise, prompt texts, checkpoint and LoRA names and strengths, size, batch size, and the file name prefix. **All fields** shows every setting. The filter box narrows either list by node or field name.
+- Dropdowns list what is installed, and open ComfyUI's own list menu: start typing to filter it, as in a LoRA loader. That includes the LoRA and position pickers under **Add**. A value that is not installed any more is marked `(not installed)`. `🎲` beside a seed picks a new one. Inputs that are wired to another node are not listed; only values typed into the job can change.
+- **LoRAs**, at the top, lists every LoRA in the job with its strengths.
+  - `✕` removes one. A LoRA loader node is taken out, and the model and clip are wired straight past it. For an rgthree Power Lora Loader, only that entry is taken out.
+  - To **add** one: pick the LoRA, set its model and clip strengths, choose where it goes, and click **Add**. It can go after the last LoRA loader of a chain, or right after a model loader. A new Load LoRA node is wired in there. If there is no CLIP at that point (for example after Load Diffusion Model), it uses the one CLIP source the text encoders read. If there isn't exactly one, it adds a model-only LoRA, and the clip box is greyed out.
+  - Adding or removing a LoRA takes effect at once, and also saves any field changes you haven't saved yet.
+  - The saved image's workflow gets the same change. An added LoRA shows as a new node under the one it follows. A removed loader shows as bypassed; a removed rgthree entry shows switched off. A LoRA inside a subgraph is changed in the run, but not in the saved workflow, and the note under the row says so.
+- Changed fields turn orange. **Save** writes them into the waiting job, and **Revert** drops them. ComfyUI checks a saved job the same way it checks a new one. If it refuses a value (for example a number past the field's maximum), the job stays as it was and the reason shows in red under the field.
+- A job that starts running before you save it can't be changed any more. Saving then says so, and changes nothing.
+- The workflow embedded in the saved PNG is updated too, so dragging the image back in shows the values that were really used. If that fails for a field (an unusual custom node), the note under the row names it. The run still uses the new value; only the copy of the workflow inside the image keeps the old one.
+
+**`→ all`** beside a field sets that value on every other waiting job. It asks first. In each job it changes the node with the same id and type. If there is none, it uses the only node of that type in the job. A job with none, or with more than one, is skipped. The message afterwards says how many jobs changed and why any were skipped (for example `Skipped: 1 no KSampler`). The job you are editing keeps the value as an unsaved change: press **Save** for it too.
+
+The list follows the queue as it changes. It never redraws a job you are partway through editing. If someone else (another tab, a script) changes that job meanwhile, a note says so: **Save** applies your changes on top of the new version, and **Revert** shows the new version.
+
+**Free memory on model change** (checkbox at the top of the panel, on by default). Before a job that loads a checkpoint, diffusion model or text encoder the previous job didn't load, ComfyUI unloads every model and clears its cache first, as ComfyUI's own `/free` does. Without it, the old model is still held while the new one loads, and on the Orin the job fails with `VRAM reservation failed`. Each switch costs a model reload; jobs that only change LoRAs or settings are not affected. The setting is kept in `~/ComfyUI/user/queue_editor.json`, applies to every job in the queue (however it was queued), and needs a ComfyUI restart the first time.
+
 ## moFlo
 
 A command-line tool that downloads the models you have liked on Civitai into your ComfyUI models folder, without ever fetching one you already have. It also saves preview images in the layout Model Preview Popup reads, can tag file names with their base model, and can identify model files you got elsewhere.
@@ -680,6 +724,12 @@ The ComfyUI pieces add these routes to the ComfyUI server, handy for scripts:
 | `GET /Model.Preview.Popup/image?folder=<folder>&filename=<file>&name=<preview>` | One preview image (only files the list route returns) |
 | `GET /image_recall/info?filename=<input image>` | What Image Recall would load for an image in the input folder, as `{text, found}` |
 | `GET /image_recall/recall?filename=<input image>` | The same as structured JSON (checkpoint, LoRAs, prompts, settings, notes), plus the lists of checkpoints, LoRAs, samplers and schedulers. The settings panel uses it. |
+| `GET /queue_editor/list` | The running and waiting jobs in run order: `prompt_id`, `number`, `create_time` and the API prompt of each (`?workflows=1` adds each job's embedded workflow) |
+| `GET /queue_editor/job?prompt_id=<id>` | One queued job, with its embedded workflow |
+| `POST /queue_editor/edit` | `{jobs: [{prompt_id, changes: [{node, input, value}], ops?, workflow?}]}`: changes waiting jobs after ComfyUI's usual check. `ops` adds or removes LoRAs: `{op: "add_lora", after, model_slot, clip_src, lora_name, strength_model, strength_clip, new_id?}` or `{op: "remove_lora", node, passthrough: {slot: input}}` (`key` instead of `passthrough` for one entry of a multi-LoRA node). Each job's result is `ok`, `invalid` (with `node_errors`), `started` or `conflict` |
+| `POST /queue_editor/move` | `{prompt_id, to}` with `to` = `up`, `down`, `front`, `back` or a position from 0: reorders the waiting jobs |
+| `POST /queue_editor/duplicate` | `{prompt_id, changes?, workflow?}`: queues a copy right after the job and returns `new_prompt_id` |
+| `GET` / `POST /queue_editor/settings` | `{free_on_model_change}`: read or set **Free memory on model change** |
 | `GET /Model.Preview.Popup/bases` | The base model of every file in the filtered folders, plus labels |
 
 Names are as ComfyUI lists them, relative to the model folder (for example `flux1_dev/x.safetensors`).

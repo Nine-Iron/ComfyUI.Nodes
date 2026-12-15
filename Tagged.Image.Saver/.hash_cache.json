@@ -73,5 +73,20 @@
   "size": 21486616,
   "mtime": 1796300652.3746612,
   "v3": "3031ad082790548f9015764d64f419cd9cd77983b8981733ac170ac386abd04f"
+ },
+ "/home/jetson/ComfyUI/models/checkpoints/sdxl1/Juggernaut_XI_byRunDiffusion.safetensors": {
+  "size": 7105350536,
+  "mtime": 1795510693.3882105,
+  "v2": "33e58e86686f6b386c526682b5da9228ead4f91d994abd4b053442dc5b42719e"
+ },
+ "/home/jetson/ComfyUI/models/loras/sdxl1/ais-blmn-sdxl.safetensors": {
+  "size": 228455548,
+  "mtime": 1794298088.8450735,
+  "v3": "19f617b25791a2b271dd3698eb161d572d12487390c9e79b57bde6549437863f"
+ },
+ "/home/jetson/ComfyUI/models/loras/flux1_dev/FluxDFaeTasticDetails.safetensors": {
+  "size": 22433528,
+  "mtime": 1794296648.7737396,
+  "v3": "6ff44447221b347c1315927c08b9379f8288c7e03d2ab1a7f2b28c2ef069d982"
  }
 }
