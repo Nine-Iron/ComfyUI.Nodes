@@ -76,6 +76,9 @@ def _cached(path, kind):
             entry = {"size": st.st_size, "mtime": st.st_mtime}
             cache[path] = entry
         if kind not in entry:
+            if st.st_size > 256 << 20:
+                print(f"  hashing {os.path.basename(path)} ({st.st_size / (1 << 30):.1f} GB; once, then cached) ...",
+                      flush=True)
             entry[kind] = _sha256(path, skip_safetensors_header=(kind == "v3"))
             tmp = CACHE_PATH + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -385,12 +388,16 @@ def _text_fields(data):
     return out
 
 
+SETTINGS_LINE = (r"^\s*(Steps|Size|Sampler|Schedule type|CFG scale|Seed|Model|Model hash|VAE|"
+                 r"Denoising strength|Lora hashes|Distilled CFG Scale|Hires [^:,]+): ")
+
+
 def split_params(params):
     """A1111 text -> (prompt, negative, [(key, value), ...]) with quoted values kept whole."""
     import re
     lines = params.strip("\n").split("\n")
     settings = []
-    if lines and re.match(r"^\s*Steps: ", lines[-1]):
+    if lines and re.match(SETTINGS_LINE, lines[-1]):
         last = lines.pop()
         settings = [(m.group(1).strip(), m.group(2).strip()) for m in
                     re.finditer(r'\s*([^:,"]+?):\s*("(?:[^"\\]|\\.)*"|[^,]*)\s*(?:,|$)', last) if m.group(1).strip()]
@@ -536,7 +543,119 @@ def write_merged(up_path, ud, text):
     return path
 
 
-# Finding an upscaled image's original by the picture itself.
+# Finding an upscaled image's original.
+def _png_size(path):
+    with open(path, "rb") as fh:
+        head = fh.read(24)
+    if head[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    return struct.unpack(">II", head[16:24])
+
+
+def has_gen_info(path):
+    """True when the PNG says what made it (a model or LoRAs), so it can serve as an original."""
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return False
+    fields = _text_fields(data)
+    if fields.get("Model") or fields.get("Lora"):
+        return True
+    params = _params_of(path, data, fields) or ""
+    return any(k in params for k in ("Model: ", "Model hash: ", "Lora hashes: "))
+
+
+def loaded_names(path):
+    """File names the image's own workflow loaded (Load Image and the like): an upscale
+    workflow names the picture it upscaled."""
+    fields = _text_fields(open(path, "rb").read())
+    names = []
+    try:
+        g = json.loads(fields.get("prompt") or "{}")
+        for n in g.values():
+            v = (n.get("inputs") or {}).get("image")
+            if "load" in str(n.get("class_type", "")).lower() and isinstance(v, str):
+                names.append(v)
+    except Exception:
+        pass
+    try:
+        for n in json.loads(fields.get("workflow") or "{}").get("nodes", []):
+            wv = n.get("widgets_values")
+            if str(n.get("type", "")).startswith("LoadImage") and isinstance(wv, list) and wv and isinstance(wv[0], str):
+                names.append(wv[0])
+    except Exception:
+        pass
+    out = []
+    for name in names:
+        name = name.split(" [")[0].replace("\\", "/")          # "x.png [input]" annotations
+        if name not in out:
+            out.append(name)
+    return out
+
+
+class Originals:
+    """PNGs under the --originals folders (and ComfyUI's input folder), read lazily:
+    only the header up front; text and pixels only for files that could match."""
+
+    def __init__(self, dirs):
+        self.files = []
+        seen = set()
+        for d in dirs:
+            if not os.path.isdir(d):
+                continue
+            print(f"looking through {d} ...", flush=True)
+            for dirpath, dirnames, files in os.walk(d):
+                dirnames[:] = [x for x in dirnames if x != "CivitAI-metas" and not x.startswith(".")]
+                for f in files:
+                    if f.lower().endswith(".png"):
+                        p = os.path.realpath(os.path.join(dirpath, f))
+                        if p not in seen:
+                            seen.add(p)
+                            self.files.append(p)
+        self._size, self._sig, self._info = {}, {}, {}
+        print(f"{len(self.files)} PNGs to compare against", flush=True)
+
+    def size(self, p):
+        if p not in self._size:
+            try:
+                self._size[p] = _png_size(p)
+            except Exception:
+                self._size[p] = None
+        return self._size[p]
+
+    def info(self, p):
+        if p not in self._info:
+            self._info[p] = has_gen_info(p)
+        return self._info[p]
+
+    def sig(self, p):
+        if p not in self._sig:
+            try:
+                self._sig[p] = _signature(p)[1]
+            except Exception:
+                self._sig[p] = None
+        return self._sig[p]
+
+    def by_name(self, names, up_path):
+        for name in names:
+            base = os.path.basename(name)
+            for p in self.files:
+                if os.path.basename(p) == base and not _same_file(p, up_path) and self.info(p):
+                    return p
+        return None
+
+
+def _same_file(a, b):
+    try:
+        if os.path.samefile(a, b):
+            return True
+        if os.path.getsize(a) != os.path.getsize(b):
+            return False
+        return open(a, "rb").read() == open(b, "rb").read()
+    except OSError:
+        return False
+
+
 def _signature(path):
     from PIL import Image
     with Image.open(path) as im:
@@ -546,49 +665,46 @@ def _signature(path):
 
 
 def find_original(up_path, pool):
-    """The PNG in pool (path -> (aspect, pixels)) that looks like up_path, or None."""
+    """up_path's original among pool: the file its workflow loaded if that is there,
+    else the picture that looks like it. None (with a message) when there is none."""
+    named = pool.by_name(loaded_names(up_path), up_path)
+    if named:
+        print(f"{up_path}: its workflow loaded {os.path.basename(named)}", flush=True)
+        return named
     try:
-        aspect, sig = _signature(up_path)
+        uw, uh = _png_size(up_path)
+        sig = _signature(up_path)[1]
     except Exception as e:
         print(f"{up_path}: can't read it ({e})")
         return None
+    aspect = uw / uh
+    shaped = [p for p in pool.files if pool.size(p) and abs(pool.size(p)[0] / pool.size(p)[1] - aspect) / aspect <= 0.02
+              and pool.size(p)[0] <= uw and not _same_file(p, up_path)]
+    shaped = [p for p in shaped if pool.info(p)]   # only files that say what made them
+    if len(shaped) > 50:
+        print(f"{up_path}: comparing with {len(shaped)} same-shape originals ...", flush=True)
     scored = []
-    for p, (a, s) in pool.items():
-        if os.path.samefile(p, up_path) or abs(a - aspect) / aspect > 0.02:
-            continue
-        scored.append((sum(abs(x - y) for x, y in zip(sig, s)) / len(sig), p))
+    for i, p in enumerate(shaped):
+        s = pool.sig(p)
+        if s is not None:
+            scored.append((sum(abs(x - y) for x, y in zip(sig, s)) / len(sig), p))
     scored.sort()
     if not scored or scored[0][0] > 10:
         print(f"{up_path}: no original under --originals looks like it"
               + (f" (closest {scored[0][1]}, difference {scored[0][0]:.1f})" if scored else
-                 " (none with the same shape; cropped or outpainted? use --from)"))
+                 " (none with the same shape and model info; cropped or outpainted? use --from)"))
         return None
     close = [p for d, p in scored if d - scored[0][0] < 1.5]
     if len(close) > 1:
         # Copies of one picture (a stripped copy next to the original, say): take the
         # one carrying the most text. Different pictures that look alike: ask.
-        diff = lambda p, q: sum(abs(x - y) for x, y in zip(pool[p][1], pool[q][1])) / len(pool[p][1])
+        diff = lambda p, q: sum(abs(x - y) for x, y in zip(pool.sig(p), pool.sig(q))) / len(sig)
         if any(diff(close[0], q) > 0.5 for q in close[1:]):
             print(f"{up_path}: two originals look alike ({close[0]}, {close[1]}); use --from to pick")
             return None
-        info = lambda p: sum(len(v) for v in _text_fields(open(p, "rb").read()).values())
-        close.sort(key=info, reverse=True)
+        text = lambda p: sum(len(v) for v in _text_fields(open(p, "rb").read()).values())
+        close.sort(key=text, reverse=True)
     return close[0]
-
-
-def originals_pool(dirs):
-    pool = {}
-    for d in dirs:
-        for dirpath, dirnames, files in os.walk(d):
-            dirnames[:] = [x for x in dirnames if x != "CivitAI-metas"]
-            for f in files:
-                if f.lower().endswith(".png"):
-                    p = os.path.join(dirpath, f)
-                    try:
-                        pool[p] = _signature(p)
-                    except Exception:
-                        pass
-    return pool
 
 
 def copy_from(orig, up, index, skip=()):
@@ -628,13 +744,23 @@ if __name__ == "__main__":
         idx.update({k: v for k, v in _index_models(root).items() if k not in idx})
     for orig, up in a.pairs:
         copy_from(orig, up, idx, a.skip)
+    # ComfyUI's input folder (next to each --models folder): where Load Image reads from.
+    inputs = [os.path.join(os.path.dirname(os.path.abspath(m.rstrip("/"))), "input") for m in a.models]
     if a.originals:
-        pool = originals_pool(a.originals)
-        print(f"{len(pool)} PNGs under --originals")
+        pool = Originals(a.originals + [d for d in inputs if d not in a.originals])
         for p in a.pngs:
             orig = find_original(p, pool)
             if orig:
                 copy_from(orig, p, idx, a.skip)
     else:
+        pool = None
         for p in a.pngs:
+            if not has_gen_info(p) and loaded_names(p):
+                # An upscale (or other rework) of a loaded picture: use that picture's info.
+                pool = pool or Originals(inputs)
+                orig = pool.by_name(loaded_names(p), p)
+                if orig:
+                    print(f"{p}: no model info of its own; its workflow loaded {os.path.basename(orig)}")
+                    copy_from(orig, p, idx, a.skip)
+                    continue
             fix_png(p, idx, a.prompt, a.skip)
