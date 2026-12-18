@@ -16,3 +16,6 @@ moFlo/moflo.exe
 .DS_Store
 .vscode/
 .idea/
+
+# Images (e.g. ComfyUI outputs)
+*.png
