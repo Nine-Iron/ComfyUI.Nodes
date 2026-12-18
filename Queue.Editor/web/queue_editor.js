@@ -11,7 +11,7 @@ const SEED_RE = /^(seed|noise_seed)$/;
 const KEY_RE = new RegExp("^(" + [
   "seed", "noise_seed", "steps", "cfg", "guidance", "sampler_name", "scheduler", "denoise",
   "text", "text_g", "text_l", "prompt", "positive", "negative",
-  "ckpt_name", "unet_name", "lora_name", "lora_\\d+", "strength_model", "strength_clip",
+  "ckpt_name", "unet_name", "clip_name\\d*", "vae_name", "lora_name", "lora_\\d+", "strength_model", "strength_clip",
   "width", "height", "batch_size", "shift", "max_shift", "base_shift", "filename_prefix",
 ].join("|") + ")$");
 const TEXT_NAMES = ["text", "text_g", "text_l", "prompt", "positive", "string", "value", "template"];
@@ -147,6 +147,8 @@ const store = {
 for (const ev of ["status", "execution_start", "execution_success", "execution_error", "execution_interrupted"]) {
   api.addEventListener(ev, () => store.schedule());
 }
+const historyListeners = new Set();
+api.addEventListener("execution_start", () => { for (const fn of historyListeners) fn(); });
 api.addEventListener("progress", ({ detail }) => {
   if (!detail?.prompt_id) return;
   store.progress.set(detail.prompt_id, detail);
@@ -544,6 +546,9 @@ textarea.qe-input{min-height:84px;resize:vertical;width:100%}
 .qe-grip:active{cursor:grabbing}
 .qe-row.dragging{opacity:.5}
 .qe-drop{height:3px;border-radius:2px;background:var(--p-primary-color,#4a8);flex:none}
+.qe-tabs{display:flex;gap:2px}
+.qe-fav-name{font-weight:600}
+.qe-star.on{color:#e9c23b;border-color:#e9c23b}
 `;
   document.head.append(h("style", { id: "qe-style", textContent: css }));
 }
@@ -682,6 +687,7 @@ export function buildPanel(root) {
     rows: new Map(),         // prompt_id -> row record
     mode: "key",
     search: "",
+    tab: "queue",            // queue | history | favorites
   };
   const title = h("div", { class: "qe-title", textContent: "Queue Editor" });
   const msg = h("div", { class: "qe-msg" });
@@ -711,10 +717,130 @@ export function buildPanel(root) {
       say(`Could not change the setting: ${e.message}`, true);
     }
   });
+  const saved = h("div", { class: "qe-list", style: { display: "none" } });
+  const tabBtns = {
+    queue: btn("Queue", "Running and waiting jobs", () => showTab("queue")),
+    history: btn("History", `The last ${20} different jobs that ran`, () => showTab("history")),
+    favorites: btn("Favorites", "Jobs you starred in History", () => showTab("favorites")),
+  };
   root.append(
-    h("div", { class: "qe-head" }, title, freeLbl, btn("⟳", "Reload the queue", () => store.refresh())),
-    msg, list,
+    h("div", { class: "qe-head" }, title, freeLbl, btn("⟳", "Reload", () => {
+      if (ui.tab === "queue") store.refresh(); else loadSaved();
+    })),
+    h("div", { class: "qe-tabs" }, Object.values(tabBtns)),
+    msg, list, saved,
   );
+
+  function showTab(tab) {
+    ui.tab = tab;
+    for (const [k, b] of Object.entries(tabBtns)) b.classList.toggle("on", k === tab);
+    list.style.display = tab === "queue" ? "" : "none";
+    saved.style.display = tab === "queue" ? "none" : "";
+    freeLbl.style.display = tab === "queue" ? "" : "none";
+    if (tab !== "queue") loadSaved();
+  }
+
+  // ---- History / Favorites
+  let savedSeq = 0;
+  async function loadSaved() {
+    const kind = ui.tab;
+    if (kind === "queue") return;
+    const seq = ++savedSeq;
+    let data;
+    try {
+      data = await getJSON(`${BASE}/history?kind=${kind}`);
+    } catch (e) {
+      if (seq !== savedSeq) return;
+      saved.replaceChildren(h("div", { class: "qe-empty", textContent:
+        `Could not read the ${kind}: ${e.message || e}. Restart ComfyUI if the Queue Editor was just updated.` }));
+      return;
+    }
+    if (seq !== savedSeq || ui.tab !== kind) return;
+    const favKeys = new Set(data.favorite_keys || []);
+    const rows = (data.entries || []).map((e) => savedRow(kind, e, favKeys.has(e.key)));
+    saved.replaceChildren(...(rows.length ? rows : [h("div", { class: "qe-empty", textContent: kind === "history"
+      ? "No history yet. Jobs show up here when they start running."
+      : "No favorites yet. Click ★ on a History entry to keep it here." })]));
+  }
+
+  function savedRow(kind, e, isFav) {
+    const sum = summarize(e.prompt);
+    const when = e.time ? new Date(e.time) : null;
+    const whenText = when ? `${when.toLocaleDateString()} ${when.toLocaleTimeString()}` : "";
+    const full = async () => getJSON(`${BASE}/history/item?kind=${kind}&id=${encodeURIComponent(e.id)}`);
+    const ckpt = sum.line.split(" · ")[0];
+    const loadName = e.name || `${ckpt && ckpt !== "(no settings found)" ? ckpt : "workflow"} ${when
+      ? when.toLocaleTimeString().replace(/:/g, ".") : ""}`.trim();
+    const buttons = [
+      btn("Load", "Open this workflow in a new canvas tab", async () => {
+        try {
+          const entry = await full();
+          const wf = entry.extra_pnginfo?.workflow;
+          if (wf) await app.loadGraphData(clone(wf), true, true, loadName);
+          else await app.loadApiJson(clone(entry.prompt), loadName);
+          say(`Loaded ${loadName}.`);
+        } catch (err) {
+          say(`Could not load it: ${err.message || err}`, true);
+        }
+      }),
+      btn("Queue", "Run this again exactly as it was", async () => {
+        try {
+          const entry = await full();
+          const body = { prompt: entry.prompt, client_id: api.clientId };
+          if (entry.extra_pnginfo) body.extra_data = { extra_pnginfo: entry.extra_pnginfo };
+          await post("/prompt", body);
+          say("Queued.");
+          store.refresh();
+        } catch (err) {
+          say(`Not queued: ${err.message || err}`, true, 15000);
+        }
+      }),
+    ];
+    if (kind === "history") {
+      buttons.push(
+        btn("★", isFav ? "Already in Favorites" : "Add to Favorites", async () => {
+          if (isFav) { say("That one is already in Favorites."); return; }
+          try {
+            const res = await post(`${BASE}/favorites`, { action: "add", history_id: e.id });
+            if (res?.error) say(res.error, true); else say("Added to Favorites.");
+          } catch (err) { say(String(err.message || err), true); }
+          loadSaved();
+        }, { className: `qe-btn qe-star${isFav ? " on" : ""}` }),
+        btn("✕", "Remove from History", async () => {
+          try { await post(`${BASE}/history/remove`, { id: e.id }); }
+          catch (err) { say(String(err.message || err), true); }
+          loadSaved();
+        }));
+    } else {
+      buttons.push(
+        btn("Rename", "Give this favorite a name (empty = the automatic summary)", async () => {
+          const name = window.prompt("Name for this favorite (leave empty for none):", e.name || "");
+          if (name === null) return;
+          try {
+            const res = await post(`${BASE}/favorites`, { action: "rename", id: e.id, name });
+            if (res?.error) say(res.error, true);
+          } catch (err) { say(String(err.message || err), true); }
+          loadSaved();
+        }),
+        btn("✕", "Remove from Favorites", async () => {
+          if (!confirm(`Remove ${e.name ? `"${e.name}"` : "this favorite"} from Favorites?`)) return;
+          try { await post(`${BASE}/favorites`, { action: "remove", id: e.id }); }
+          catch (err) { say(String(err.message || err), true); }
+          loadSaved();
+        }));
+    }
+    return h("div", { class: "qe-row" },
+      e.name ? h("div", { class: "qe-fav-name", textContent: e.name }) : null,
+      h("div", { class: "qe-line" },
+        h("span", { class: "qe-time", textContent: whenText }),
+        h("span", { class: "qe-sum", textContent: sum.line, title: [sum.line, ...sum.loras].join("\n") }),
+        h("span", { class: "qe-btns" }, buttons)),
+      sum.text ? h("div", { class: "qe-snip", textContent: sum.text, title: sum.text }) : null);
+  }
+
+  const onJobStart = () => { if (ui.tab === "history") setTimeout(loadSaved, 300); };
+  historyListeners.add(onJobStart);
+  showTab("queue");
 
   let msgTimer = null;
   function say(text, err = false, ms = 8000) {
@@ -1203,7 +1329,7 @@ export function buildPanel(root) {
   const unsub = store.subscribe(render);
   const unprog = store.onProgress(onProgress);
   return {
-    destroy() { unsub(); unprog(); clearTimeout(msgTimer); },
+    destroy() { unsub(); unprog(); historyListeners.delete(onJobStart); clearTimeout(msgTimer); },
     refresh: () => store.refresh(),
   };
 }
