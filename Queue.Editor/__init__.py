@@ -19,13 +19,27 @@ job that loads a model file the previous job did not, the worker is made to
 unload every model, clear its output cache and run gc first. Otherwise the old
 checkpoint/text encoder is still held while the new one loads, and on a small
 GPU the next reservation fails ("VRAM reservation failed").
+
+History and Favorites: each job is recorded as the worker starts it (so Queue
+Editor edits are in it) into user/queue_editor_history.json, the last 20
+different prompts, newest first (a different seed alone does not count). Favorites are copies kept in
+user/queue_editor_favorites.json with no limit. Only the prompt and
+extra_pnginfo (the workflow) are kept, never client ids or API keys.
+
+Run order in the image feed: ComfyUI's job list (and so the assets panel and
+image feed) sorts finished jobs by create_time. A job moved up the queue keeps
+its old create_time and would sort in among older runs, so when a job starts
+before one queued after it, its create_time is moved to just after the last
+started job's.
 """
 import copy
+import hashlib
 import heapq
 import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 
@@ -400,18 +414,194 @@ def _model_files(prompt):
     return frozenset(files)
 
 
-class _FreeOnSwitch:
-    """Wraps PromptQueue.get. The worker calls get(timeout=0) when it can start a
-    job; if that job loads a file the last one did not, set ComfyUI's own
-    free_memory flag (what POST /free does) and answer "nothing yet". With no job
-    running, the worker then unloads models, resets its cache and runs gc, and
-    asks again, and this time gets the job."""
+# ---- history and favorites ---------------------------------------------------
+
+_HISTORY_FILE = os.path.join(folder_paths.get_user_directory(), "queue_editor_history.json")
+_FAVORITES_FILE = os.path.join(folder_paths.get_user_directory(), "queue_editor_favorites.json")
+_HISTORY_MAX = 20
+_store_lock = threading.Lock()
+
+
+def _load_list(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [e for e in data if isinstance(e, dict) and "id" in e] if isinstance(data, list) else []
+
+
+def _save_list(path, entries):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(entries, f)
+    os.replace(tmp, path)
+
+
+_lists = {"history": _load_list(_HISTORY_FILE), "favorites": _load_list(_FAVORITES_FILE)}
+_files = {"history": _HISTORY_FILE, "favorites": _FAVORITES_FILE}
+
+
+_SEED = re.compile(r"^(seed|noise_seed)$")
+
+
+def _prompt_key(prompt):
+    """Same key = same history entry. Seeds are left out, so runs that differ only
+    in seed count as one workflow (the newest run's seed is the one kept)."""
+    stripped = {}
+    for nid, node in (prompt or {}).items():
+        if isinstance(node, dict) and isinstance(node.get("inputs"), dict):
+            node = {**node, "inputs": {k: v for k, v in node["inputs"].items()
+                                       if not (_SEED.match(k) and not _is_link(v))}}
+        stripped[nid] = node
+    return hashlib.sha1(json.dumps(stripped, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _rekey():
+    """Entries saved under an older key rule get the current one; history duplicates collapse
+    into the newest."""
+    seen = set()
+    hist = []
+    for e in _lists["history"]:
+        e["key"] = _prompt_key(e.get("prompt"))
+        if e["key"] not in seen:
+            seen.add(e["key"])
+            hist.append(e)
+    _lists["history"] = hist
+    for e in _lists["favorites"]:
+        e["key"] = _prompt_key(e.get("prompt"))
+
+
+_rekey()
+
+
+def _record_history(item):
+    """Put a starting job at the top of the history; an earlier run with the same key is dropped."""
+    prompt, extra = item[2], item[3] or {}
+    pnginfo = extra.get("extra_pnginfo")
+    entry = {
+        "id": str(uuid.uuid4()),
+        "key": _prompt_key(prompt),
+        "time": int(time.time() * 1000),
+        "prompt": copy.deepcopy(prompt),
+        # Only the PNG metadata (the workflow): never client_id or API keys.
+        "extra_pnginfo": copy.deepcopy(pnginfo) if isinstance(pnginfo, dict) else None,
+    }
+    with _store_lock:
+        hist = [e for e in _lists["history"] if e.get("key") != entry["key"]]
+        hist.insert(0, entry)
+        del hist[_HISTORY_MAX:]
+        _lists["history"] = hist
+        _save_list(_HISTORY_FILE, hist)
+
+
+def _light(entry):
+    pnginfo = entry.get("extra_pnginfo") or {}
+    return {"id": entry["id"], "key": entry.get("key"), "time": entry.get("time"), "name": entry.get("name"),
+            "prompt": entry.get("prompt"), "has_workflow": isinstance(pnginfo.get("workflow"), dict)}
+
+
+def _kind(value):
+    return value if value in _lists else None
+
+
+async def history_list(request):
+    kind = _kind(request.query.get("kind", "history"))
+    if kind is None:
+        return web.json_response({"error": "kind must be history or favorites"}, status=400)
+    with _store_lock:
+        out = [_light(e) for e in _lists[kind]]
+        fav_keys = sorted({e.get("key") for e in _lists["favorites"]})
+    return web.json_response({"entries": out, "favorite_keys": fav_keys})
+
+
+async def history_item(request):
+    kind = _kind(request.query.get("kind", "history"))
+    pid = request.query.get("id")
+    with _store_lock:
+        entry = next((e for e in _lists.get(kind) or [] if e["id"] == pid), None)
+        entry = copy.deepcopy(entry)
+    if entry is None:
+        return web.json_response({"error": "that entry is gone"}, status=404)
+    return web.json_response(entry)
+
+
+async def _body(request):
+    try:
+        data = await request.json()
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def history_remove(request):
+    data = await _body(request)
+    if data is None:
+        return web.json_response({"error": "expected JSON"}, status=400)
+    with _store_lock:
+        _lists["history"] = [e for e in _lists["history"] if e["id"] != data.get("id")]
+        try:
+            _save_list(_HISTORY_FILE, _lists["history"])
+        except OSError as ex:
+            return web.json_response({"error": f"could not save: {ex}"}, status=500)
+    return web.json_response({"result": "ok"})
+
+
+async def favorites_edit(request):
+    data = await _body(request)
+    if data is None:
+        return web.json_response({"error": "expected JSON"}, status=400)
+    action = data.get("action")
+    with _store_lock:
+        favs = _lists["favorites"]
+        if action == "add":
+            src = next((e for e in _lists["history"] if e["id"] == data.get("history_id")), None)
+            if src is None:
+                return web.json_response({"error": "that history entry is gone"})
+            if any(e.get("key") == src.get("key") for e in favs):
+                return web.json_response({"result": "ok", "already": True})
+            fav = copy.deepcopy(src)
+            fav["id"] = str(uuid.uuid4())
+            favs.insert(0, fav)
+        elif action == "rename":
+            fav = next((e for e in favs if e["id"] == data.get("id")), None)
+            if fav is None:
+                return web.json_response({"error": "that favorite is gone"})
+            name = str(data.get("name") or "").strip()
+            if name:
+                fav["name"] = name[:200]
+            else:
+                fav.pop("name", None)
+        elif action == "remove":
+            _lists["favorites"] = favs = [e for e in favs if e["id"] != data.get("id")]
+        else:
+            return web.json_response({"error": "action must be add, rename or remove"}, status=400)
+        try:
+            _save_list(_FAVORITES_FILE, favs)
+        except OSError as ex:
+            return web.json_response({"error": f"could not save: {ex}"}, status=500)
+    return web.json_response({"result": "ok"})
+
+
+# ---- the queue hook ------------------------------------------------------------
+
+class _QueueHook:
+    """Wraps PromptQueue.get, which the worker calls (timeout=0) when it can start a job.
+
+    Free memory on model change: if the next job loads a file the last one did
+    not, set ComfyUI's own free_memory flag (what POST /free does) and answer
+    "nothing yet". With no job running, the worker then unloads models, resets
+    its cache and runs gc, and asks again, and this time gets the job.
+
+    For each job handed out: keep create_time in run order (see the module
+    docstring) and record the job in the history."""
 
     def __init__(self, q):
         self.q = q
         self.orig = q.get
         self.last = None       # model files of the last job handed to the worker
         self.waiting = False   # flag set, worker has not consumed it yet
+        self.last_ct = 0       # create_time of the last job handed to the worker
         q.get = self.get
 
     def get(self, timeout=None):
@@ -433,16 +623,30 @@ class _FreeOnSwitch:
                         return None
         got = self.orig(timeout)
         if got is not None:
-            files = _model_files(got[0][2])
+            item = got[0]
+            files = _model_files(item[2])
             if files:
                 self.last = files
+            try:
+                extra = item[3]
+                ct = extra.get("create_time") if isinstance(extra, dict) else None
+                if isinstance(ct, (int, float)) and not isinstance(ct, bool):
+                    if ct <= self.last_ct:
+                        extra["create_time"] = ct = self.last_ct + 1
+                    self.last_ct = ct
+            except Exception:
+                log.exception("could not keep create_time in run order")
+            try:
+                _record_history(item)
+            except Exception:
+                log.exception("could not record the job in the history")
         return got
 
 
 try:
-    _free_on_switch = _FreeOnSwitch(_queue())
+    _free_on_switch = _QueueHook(_queue())
 except Exception:
-    logging.exception("[Queue Editor] could not hook the queue; free-on-model-change is off")
+    logging.exception("[Queue Editor] could not hook the queue; free-on-model-change and history are off")
     _free_on_switch = None
 
 
@@ -472,6 +676,10 @@ _routes.post(f"{BASE}/move")(move)
 _routes.post(f"{BASE}/duplicate")(duplicate)
 _routes.get(f"{BASE}/settings")(get_settings)
 _routes.post(f"{BASE}/settings")(set_settings)
+_routes.get(f"{BASE}/history")(history_list)
+_routes.get(f"{BASE}/history/item")(history_item)
+_routes.post(f"{BASE}/history/remove")(history_remove)
+_routes.post(f"{BASE}/favorites")(favorites_edit)
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}

@@ -483,7 +483,7 @@ To **reorder**, drag a waiting job by its grip `⠿` (left end of the row) and d
 
 **Edit** lists the job's settings grouped by node, under each node's title:
 
-- **Key fields** shows seeds, steps, cfg, sampler, scheduler, denoise, prompt texts, checkpoint and LoRA names and strengths, size, batch size, and the file name prefix. **All fields** shows every setting. The filter box narrows either list by node or field name.
+- **Key fields** shows seeds, steps, cfg, sampler, scheduler, denoise, prompt texts, checkpoint, diffusion model, CLIP (text encoder) and VAE file names, LoRA names and strengths, size, batch size, and the file name prefix. **All fields** shows every setting. The filter box narrows either list by node or field name.
 - Dropdowns list what is installed, and open ComfyUI's own list menu: start typing to filter it, as in a LoRA loader. That includes the LoRA and position pickers under **Add**. A value that is not installed any more is marked `(not installed)`. `🎲` beside a seed picks a new one. Inputs that are wired to another node are not listed; only values typed into the job can change.
 - **LoRAs**, at the top, lists every LoRA in the job with its strengths.
   - `✕` removes one. A LoRA loader node is taken out, and the model and clip are wired straight past it. For an rgthree Power Lora Loader, only that entry is taken out.
@@ -499,6 +499,10 @@ To **reorder**, drag a waiting job by its grip `⠿` (left end of the row) and d
 The list follows the queue as it changes. It never redraws a job you are partway through editing. If someone else (another tab, a script) changes that job meanwhile, a note says so: **Save** applies your changes on top of the new version, and **Revert** shows the new version.
 
 **Free memory on model change** (checkbox at the top of the panel, on by default). Before a job that loads a checkpoint, diffusion model or text encoder the previous job didn't load, ComfyUI unloads every model and clears its cache first, as ComfyUI's own `/free` does. Without it, the old model is still held while the new one loads, and on the Orin the job fails with `VRAM reservation failed`. Each switch costs a model reload; jobs that only change LoRAs or settings are not affected. The setting is kept in `~/ComfyUI/user/queue_editor.json`, applies to every job in the queue (however it was queued), and needs a ComfyUI restart the first time.
+
+**History and Favorites** (tabs under the panel title). **History** keeps the last 20 different jobs that ran, newest first. A job is recorded when it starts running, so changes made in the Queue Editor are included. "Different" means any setting except the seed: a new prompt, strength or model is a new entry. A run that only has a new seed replaces its earlier entry, moves it back to the top and keeps the newest seed. Each entry has **Load** (opens the workflow in a new canvas tab), **Queue** (runs it again exactly as it was), **★** (copies it to Favorites) and **✕** (removes it). **Favorites** keeps everything you star, with no limit, and adds **Rename**. Both are kept in `~/ComfyUI/user/queue_editor_history.json` and `~/ComfyUI/user/queue_editor_favorites.json`. Only the job and its workflow are saved, never client ids or API keys. Needs a ComfyUI restart the first time.
+
+**Order in the image feed.** ComfyUI sorts finished jobs (the assets panel and the image feed) by the time each job was queued. A job you move up the queue would land among older images. So when a job starts before one queued after it, the Queue Editor moves its time to just after the last job that started, and its images go to the top as usual. Jobs that run in normal order keep their real times.
 
 ## moFlo
 
@@ -730,6 +734,10 @@ The ComfyUI pieces add these routes to the ComfyUI server, handy for scripts:
 | `POST /queue_editor/move` | `{prompt_id, to}` with `to` = `up`, `down`, `front`, `back` or a position from 0: reorders the waiting jobs |
 | `POST /queue_editor/duplicate` | `{prompt_id, changes?, workflow?}`: queues a copy right after the job and returns `new_prompt_id` |
 | `GET` / `POST /queue_editor/settings` | `{free_on_model_change}`: read or set **Free memory on model change** |
+| `GET /queue_editor/history?kind=history\|favorites` | The History or Favorites entries: `id`, `key`, `time`, `name`, `prompt`, `has_workflow`, plus `favorite_keys` |
+| `GET /queue_editor/history/item?kind=…&id=…` | One entry with its `extra_pnginfo` (the workflow) |
+| `POST /queue_editor/history/remove` | `{id}`: removes one History entry |
+| `POST /queue_editor/favorites` | `{action: "add", history_id}`, `{action: "rename", id, name}` or `{action: "remove", id}` |
 | `GET /Model.Preview.Popup/bases` | The base model of every file in the filtered folders, plus labels |
 
 Names are as ComfyUI lists them, relative to the model folder (for example `flux1_dev/x.safetensors`).
