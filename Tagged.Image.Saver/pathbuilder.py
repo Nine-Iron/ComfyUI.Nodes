@@ -502,7 +502,8 @@ def build_prefix(prompt, node_id, template=DEFAULT_TEMPLATE, workflow_name="",
 
     info = {"anchor": anchor if anchor != save_id else None,
             "anchor_class": (prompt.get(anchor) or {}).get("class_type") if anchor != save_id else None,
-            "fields": fields, "loras": loras, "path_from": via}
+            "fields": fields, "loras": loras, "path_from": via,
+            "text_encoders": find_text_encoders(prompt, save_id) if dist else []}
     return prefix, info
 
 
@@ -616,10 +617,56 @@ def find_vae(prompt, save_id):
     return None
 
 
-def build_metadata(info, width, height, positive="", negative="", vae=None, hashes=None) -> dict:
+# Text encoder (CLIP / T5 / LLM) file inputs on a loader. CLIP Vision loaders also use
+# clip_name but encode images, not the prompt, so they are left out.
+ENCODER_INPUT = re.compile(r"^(clip_name|text_encoder|text_encoder_name|t5_name|llm_name)\d*$")
+_VISION_CLASS = re.compile(r"vision", re.I)
+
+
+def encoders_of_node(prompt, nid) -> list[str]:
+    """Text encoder files a node loads, in input order (clip_name1 before clip_name2)."""
+    node = prompt.get(nid) or {}
+    if _VISION_CLASS.search(str(node.get("class_type", ""))):
+        return []
+    inputs = node.get("inputs") or {}
+    out = []
+    for key in sorted((k for k in inputs if ENCODER_INPUT.match(k)), key=natural_id):
+        got = resolve(prompt, inputs[key], key)
+        if isinstance(got, str) and got.strip() and not name_is_off(got) and got not in out:
+            out.append(got)
+    return out
+
+
+def find_text_encoders(prompt, save_id) -> list[str]:
+    """Files of the separate text encoder loaders upstream of the save node, nearest first.
+    Empty when the checkpoint brings its own text encoder."""
+    dist = upstream_distances(prompt, save_id) if save_id in prompt else {}
+    out = []
+    for nid in sorted(dist, key=lambda n: (dist[n], natural_id(n))):
+        for name in encoders_of_node(prompt, nid):
+            if name not in out:
+                out.append(name)
+    return out
+
+
+def format_encoders(encoders) -> str:
+    """'t5xxl_fp16, clip_l' (file stems)."""
+    return ", ".join(model_stem(e) for e in encoders or [])
+
+
+def a1111_value(text: str) -> str:
+    """Quote a settings-line value that has a comma, as A1111 does for Lora hashes."""
+    return '"' + text.replace('"', "'") + '"' if "," in text else text
+
+
+def build_metadata(info, width, height, positive="", negative="", vae=None, hashes=None,
+                   text_encoders=None) -> dict:
     """Ordered {keyword: text} of what produced the image; empty values left out.
-    'parameters' is the same data in A1111 form for Civitai and other readers."""
+    'parameters' is the same data in A1111 form for Civitai and other readers.
+    text_encoders defaults to info['text_encoders'] (set by build_prefix)."""
     f = info.get("fields") or {}
+    if text_encoders is None:
+        text_encoders = info.get("text_encoders") or []
     loras = info.get("loras") or []
     model = f.get("model")
     num = lambda k: fmt_num(f.get(k)) if f.get(k) is not None else ""
@@ -638,6 +685,7 @@ def build_metadata(info, width, height, positive="", negative="", vae=None, hash
         "Size": f"{width}x{height}" if width and height else "",
         "Lora": format_lora_field(loras),
         "VAE": model_stem(vae) if vae else "",
+        "Text Encoder": format_encoders(text_encoders),
     }
     out = {k: v for k, v in out.items() if v}
 
@@ -645,7 +693,8 @@ def build_metadata(info, width, height, positive="", negative="", vae=None, hash
              ("Schedule type", out.get("Scheduler")), ("CFG scale", out.get("CFG")),
              ("Seed", out.get("Seed")), ("Size", out.get("Size")), ("Model", out.get("Model")),
              ("Denoising strength", out.get("Denoise")), ("Distilled CFG Scale", out.get("Guidance")),
-             ("VAE", out.get("VAE"))]
+             ("VAE", out.get("VAE")),
+             ("Text Encoder", a1111_value(out["Text Encoder"]) if out.get("Text Encoder") else None)]
     hashes = hashes or {}
     # Civitai links the image to model/LoRA pages only through these hashes.
     if hashes.get("Model hash"):

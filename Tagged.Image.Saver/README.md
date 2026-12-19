@@ -34,7 +34,7 @@ Put the `Tagged.Image.Saver` folder in `ComfyUI/custom_nodes/` (or symlink it th
 | `no_lora_text` | `nolora` | What `{loras}` becomes when nothing is active. |
 | `ignore_classes` | empty | Comma-separated class-name fragments to skip, e.g. `TagPicker,Sweep`. |
 | `metadata` | `essentials + workflow` | What goes into the PNG. See **Metadata** below. |
-| `model_panel` | off | Adds a black panel to the right of the saved image listing the checkpoint, LoRAs and VAE. See **Model panel** below. |
+| `model_panel` | off | Adds a black panel to the right of the saved image listing the checkpoint, LoRAs, VAE and text encoder. See **Model panel** below. |
 | `panel_width` | 0 | Panel width in px. 0 = auto (35% of the image width, at least 320). |
 | `panel_font_size` | 0 | Panel font size in px. 0 = auto (image height / 40, at least 14). |
 
@@ -58,6 +58,7 @@ Each setting that made the picture is its own PNG text field, so exiftool reads 
 | `Size` | `1024x1024` |
 | `Lora` | `Psychedelic:0.8, inkwash:0.65/0.5`: only LoRAs that ran, `/clip` when clip strength differs |
 | `VAE` | only when a separate VAE loader is used |
+| `Text Encoder` | `t5xxl_fp16, clip_l`: the CLIP / T5 / LLM file(s) of each separate text encoder loader (Load CLIP, DualCLIPLoader, the GGUF ones, ...); left out when the checkpoint brings its own. CLIP Vision loaders don't count. exiftool calls it `TextEncoder` |
 | `Parameters` | the same data as an A1111 block, for Civitai and Model Preview Popup |
 
 Empty fields are left out.
@@ -120,6 +121,9 @@ LoRAs
   inkwash  0.65 / clip 0.5
 VAE
   sdxl_vae
+Text Encoders
+  t5xxl_fp16
+  clip_l
 ```
 
 Only the file on disk gets the panel. The `images` output stays clean for downstream nodes, and the `Size` metadata field keeps the generated size. Long names wrap, and anything past the bottom of the panel is cut off with `…`.
@@ -131,7 +135,18 @@ python panel.py image.png [more.png ...]
 python panel.py --width 500 --font-size 22 ~/ComfyUI/output/*.png
 ```
 
-It reads the models from the Tagged Image Saver fields, A1111 `parameters` (Civitai, Forge), or ComfyUI's graph (stock Save Image), whichever it finds first. Files with no model info are skipped with a message.
+It reads the models from the Tagged Image Saver fields, A1111 `parameters` (Civitai, Forge), or ComfyUI's graph (stock Save Image), whichever it finds first. Files with no model info are skipped with a message. For images saved before the `Text Encoder` field existed, the text encoder is read from the graph or workflow stored in the image.
+
+## Text encoder on images saved before it was listed
+
+Images saved before the `Text Encoder` field existed still have the text encoder in their stored graph or workflow. `encoder.py` reads it from there. For each image, it writes a copy to `text-encoder/` next to the image. The copy has every original chunk, a `Text Encoder` field, and `Text Encoder: ...` added to `parameters`. Originals are never touched. Pass files or folders (folders are searched with their subfolders):
+
+```
+python encoder.py ~/ComfyUI/output
+python encoder.py image.png [more.png ...]
+```
+
+It reads ComfyUI's API graph (`prompt`) first, then the workflow (`workflow`), and only counts loaders that are switched on and wired to something. It skips images that already have the field, images with no stored graph, and images whose checkpoint brought its own text encoder. Its own `text-encoder/` copies, `CivitAI-metas/` and `model-panel/` are never read as input.
 
 ## How it finds things
 

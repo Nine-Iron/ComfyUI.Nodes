@@ -91,14 +91,15 @@ class TaggedImageSaver(SaveImage):
                 "metadata": (METADATA_MODES, {
                     "default": METADATA_MODES[0],
                     "tooltip": "essentials: only what made the image (Prompt, Negative, Model, Checkpoint, "
-                               "Sampler, Scheduler, Steps, CFG, Seed, Lora, ...) as separate PNG fields "
+                               "Sampler, Scheduler, Steps, CFG, Seed, Lora, VAE, Text Encoder, ...) as "
+                               "separate PNG fields "
                                "readable with exiftool. + workflow: also the workflow, so dragging the "
                                "image into ComfyUI reloads it. full: ComfyUI's complete graph as well.",
                 }),
                 "model_panel": ("BOOLEAN", {
                     "default": False,
                     "tooltip": "Add a black panel to the right of the saved image listing the "
-                               "checkpoint, LoRAs (with strengths) and VAE. Only the saved file "
+                               "checkpoint, LoRAs (with strengths), VAE and text encoder. Only the saved file "
                                "gets it; the images output stays clean.",
                 }),
                 "panel_width": ("INT", {
@@ -156,7 +157,8 @@ class TaggedImageSaver(SaveImage):
         panel = None
         if model_panel:
             fields_ = (info or {}).get("fields") or {}
-            panel = (panel_lines(fields_.get("model"), (info or {}).get("loras"), vae),
+            panel = (panel_lines(fields_.get("model"), (info or {}).get("loras"), vae,
+                                 (info or {}).get("text_encoders")),
                      panel_width, panel_font_size)
 
         if fields is None or metadata == METADATA_MODES[2]:

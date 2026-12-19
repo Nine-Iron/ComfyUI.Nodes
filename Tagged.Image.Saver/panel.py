@@ -17,12 +17,12 @@ from PIL import Image, ImageDraw, ImageFont
 from PIL.PngImagePlugin import PngInfo
 
 try:
-    from .pathbuilder import find_vae, fmt_num, model_stem
+    from .pathbuilder import find_text_encoders, find_vae, fmt_num, model_stem
 except ImportError:  # run as a script
     import sys
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from pathbuilder import find_vae, fmt_num, model_stem
+    from pathbuilder import find_text_encoders, find_vae, fmt_num, model_stem
 
 FONT_PATHS = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -35,9 +35,10 @@ OUT_SUBDIR = "model-panel"
 
 
 # --- lines ---------------------------------------------------------------
-def panel_lines(checkpoint=None, loras=None, vae=None) -> list[tuple[str, str]]:
+def panel_lines(checkpoint=None, loras=None, vae=None, encoders=None) -> list[tuple[str, str]]:
     """[(kind, text)] with kind 'header' or 'entry'.
-    loras: [{'name', 'model', 'clip'}] as pathbuilder.collect_loras gives them."""
+    loras: [{'name', 'model', 'clip'}] as pathbuilder.collect_loras gives them.
+    encoders: text encoder file names (or stems)."""
     lines = []
     if checkpoint:
         lines += [("header", "Checkpoint"), ("entry", model_stem(checkpoint))]
@@ -53,6 +54,9 @@ def panel_lines(checkpoint=None, loras=None, vae=None) -> list[tuple[str, str]]:
         lines.append(("entry", "none"))
     if vae:
         lines += [("header", "VAE"), ("entry", model_stem(vae))]
+    if encoders:
+        lines.append(("header", "Text Encoder" if len(encoders) == 1 else "Text Encoders"))
+        lines += [("entry", model_stem(e)) for e in encoders]
     return lines
 
 
@@ -152,16 +156,21 @@ def _loras_from_field(text):
     return out
 
 
+def _encoders_from_field(text):
+    return [e.strip() for e in str(text or "").strip('"').split(",") if e.strip()]
+
+
 def _models_from_parameters(params):
     settings = params.strip().split("\n")[-1]
-    kv = dict(p.split(": ", 1) for p in settings.split(", ") if ": " in p)
+    kv = {m.group(1).strip(): m.group(2).strip().strip('"') for m in
+          re.finditer(r'\s*([^:,"]+?):\s*("(?:[^"\\]|\\.)*"|[^,]*)\s*(?:,|$)', settings)}
     loras = []
     for name, weight in re.findall(r"<lora:([^:>]+):([^:>]+)(?::[^>]*)?>", params):
         try:
             loras.append({"name": name, "model": float(weight), "clip": None})
         except ValueError:
             loras.append({"name": name, "model": 1.0, "clip": None})
-    return kv.get("Model"), loras, kv.get("VAE")
+    return kv.get("Model"), loras, kv.get("VAE"), _encoders_from_field(kv.get("Text Encoder"))
 
 
 def _models_from_graph(graph_json):
@@ -174,18 +183,25 @@ def _models_from_graph(graph_json):
     if not saves:
         return None
     _, info = pb.build_prefix(graph, saves[0], "{model}", sampler_pick="farthest")
-    return (info["fields"].get("model"), info.get("loras") or [], find_vae(graph, saves[0]))
+    return (info["fields"].get("model"), info.get("loras") or [], find_vae(graph, saves[0]),
+            find_text_encoders(graph, saves[0]))
 
 
 def models_from_text(text: dict):
-    """(checkpoint, loras, vae) from PNG text chunks, or None if nothing found."""
+    """(checkpoint, loras, vae, text encoders) from PNG text chunks, or None if nothing found."""
+    try:
+        from .encoder import encoders_from_text
+    except ImportError:
+        from encoder import encoders_from_text
     if text.get("Checkpoint") or text.get("Model") or text.get("Lora"):
+        # Saved before the Text Encoder field existed: take it from the stored graph.
         return (text.get("Checkpoint") or text.get("Model"),
-                _loras_from_field(text.get("Lora", "")), text.get("VAE"))
+                _loras_from_field(text.get("Lora", "")), text.get("VAE"),
+                encoders_from_text(text))
     if text.get("parameters"):
         got = _models_from_parameters(text["parameters"])
         if any(got):
-            return got
+            return got[:3] + (got[3] or encoders_from_text(text),)
     if text.get("prompt"):
         try:
             got = _models_from_graph(text["prompt"])
