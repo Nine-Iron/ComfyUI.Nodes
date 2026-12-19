@@ -195,6 +195,7 @@ SETTING_KEYS = [
     ("Hires upscaler", ("Hires upscaler",)),
     ("Hires steps", ("Hires steps",)),
     ("VAE", ("VAE", "vae", "vae_name")),
+    ("Text Encoder", ("Text Encoder", "text_encoder", "textEncoder")),
 ]
 _KNOWN = {k.lower() for _, keys in SETTING_KEYS for k in keys}
 # Keys never shown as "other" settings: noise, hashes, or shown elsewhere.
@@ -377,6 +378,22 @@ def parse_comfy(prompt):
             flat["model"] = os.path.splitext(os.path.basename(str(flat.pop(k)).replace("\\", "/")))[0]
             break
     flat.pop("unet_name", None)
+    # Text encoders: every clip_name / clip_name1.. on a loader (CLIP Vision loaders excluded).
+    encoders = []
+    for nid in sorted(nodes, key=order):
+        node = nodes[nid]
+        if "vision" in node["class_type"].lower():
+            continue
+        ins = node.get("inputs", {})
+        for k in sorted(ins):
+            if re.match(r"^(clip_name|text_encoder|text_encoder_name|t5_name|llm_name)\d*$", k):
+                v = scalar(ins[k])
+                if isinstance(v, str) and v and v != "None":
+                    stem = os.path.splitext(os.path.basename(v.replace("\\", "/")))[0]
+                    if stem not in encoders:
+                        encoders.append(stem)
+    if encoders:
+        flat["text_encoder"] = ", ".join(encoders)
 
     loras = []
     for nid in sorted(nodes, key=order):

@@ -178,8 +178,10 @@ def params_from_fields(fields):
                     else f"<lora:{l}:1>" for l in loras)
     pairs = [("Steps", "Steps"), ("Sampler", "Sampler"), ("Schedule type", "Scheduler"),
              ("CFG scale", "CFG"), ("Seed", "Seed"), ("Size", "Size"), ("Model", "Model"),
-             ("Denoising strength", "Denoise"), ("Distilled CFG Scale", "Guidance"), ("VAE", "VAE")]
-    settings = ", ".join(f"{a}: {fields[b]}" for a, b in pairs if fields.get(b))
+             ("Denoising strength", "Denoise"), ("Distilled CFG Scale", "Guidance"), ("VAE", "VAE"),
+             ("Text Encoder", "Text Encoder")]
+    quote = lambda v: '"' + v.replace('"', "'") + '"' if "," in v else v
+    settings = ", ".join(f"{a}: {quote(fields[b])}" for a, b in pairs if fields.get(b))
     if not settings:
         return None
     prompt = fields.get("Prompt") or fields.get("Positive") or ""
@@ -375,7 +377,7 @@ RESIZE_SETTING = r"^(Size|Denoising strength|Hires .*|Upscale.*|Upscaler.*|.*ups
 RESIZE_FIELD = ("Size", "Denoise")
 GRAPH_CHUNKS = ("prompt", "workflow")       # the upscale's own graph stays its own
 SAVER_FIELDS = ("Prompt", "Negative", "Model", "Checkpoint", "Sampler", "Scheduler", "Steps",
-                "CFG", "Seed", "Guidance", "Lora", "VAE")
+                "CFG", "Seed", "Guidance", "Lora", "VAE", "Text Encoder")
 
 
 def _text_fields(data):
@@ -388,7 +390,7 @@ def _text_fields(data):
     return out
 
 
-SETTINGS_LINE = (r"^\s*(Steps|Size|Sampler|Schedule type|CFG scale|Seed|Model|Model hash|VAE|"
+SETTINGS_LINE = (r"^\s*(Steps|Size|Sampler|Schedule type|CFG scale|Seed|Model|Model hash|VAE|Text Encoder|"
                  r"Denoising strength|Lora hashes|Distilled CFG Scale|Hires [^:,]+): ")
 
 
@@ -511,6 +513,7 @@ def merge_meta(orig_path, up_path, index):
                    "Sampler": keys.get("Sampler"), "Scheduler": keys.get("Schedule type"),
                    "Steps": keys.get("Steps"), "CFG": keys.get("CFG scale"), "Seed": keys.get("Seed"),
                    "Guidance": keys.get("Distilled CFG Scale"), "VAE": keys.get("VAE"),
+                   "Text Encoder": (keys.get("Text Encoder") or "").strip('"') or of.get("Text Encoder"),
                    "Lora": of.get("Lora")}
     if any(uf.get(k) for k in SAVER_FIELDS):   # only for images that use the saver's fields
         for k in SAVER_FIELDS:
