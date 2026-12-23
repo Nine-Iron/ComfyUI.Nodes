@@ -82,6 +82,16 @@ Civitai links a post to the checkpoint and LoRA pages only through their hashes.
 python hashes.py --models ~/ComfyUI/models image.png [more.png ...]
 ```
 
+To leave models out of the copy, name them with `--skip` (repeatable):
+
+```sh
+python hashes.py --models ~/ComfyUI/models --skip 'detail.?tweaker' --skip '^my-lora$' image.png
+```
+
+`--skip` takes a regular expression, matched in any case against any part of the checkpoint or LoRA name (no folder or extension). Escape dots and parentheses, and use `^...$` for an exact name. A match is left out of `stripped-<name>` completely, name and hash. If nothing is left to link, no copy is written. Depth ControlNet-LoRAs and depth estimators are always left out.
+
+With `--from` or `--originals`, `--skip` only affects `stripped-<name>`; `meta-<name>` still lists every model.
+
 ### Upscaled images that lost the model and LoRAs
 
 An upscale (or any rework) often comes out without the original's model and LoRA info. Copy it back from the original:

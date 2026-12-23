@@ -224,7 +224,7 @@ def civitai_params(params, fields, index, skip=()):
               if ": " in p)
     model = kv.get("Model") or fields.get("Model")
     if skipped(model, skip):
-        print(f"  {model}: depth model, no hash")
+        print(f"  skipped model: {model}")
         model = None
     mhash = kv.get("Model hash") if model else None
     if not mhash and model and model in index:
@@ -241,7 +241,7 @@ def civitai_params(params, fields, index, skip=()):
     else:
         lhash = hash_fields(None, [(s, index.get(s)) for s in loras]).get("Lora hashes")
     if dropped:
-        print("  depth LoRA, no hash:", ", ".join(dropped))
+        print("  skipped LoRA:", ", ".join(dropped))
     missing = [s for s in ([model] if model and not mhash else [])
                + ([] if lora_m else loras) if s not in index]
     if missing:

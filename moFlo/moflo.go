@@ -55,6 +55,7 @@
 //	moflo                    show the plan, ask, then download
 //	moflo -yes               no question asked
 //	moflo -base pony         only Pony models, this run
+//	moflo -download-to DIR   put what is missing straight into DIR, this run (no disk space check)
 //	moflo -base sdxl1,sd1    only these base models, this run
 //	moflo -reconfig          pick again which base models are downloaded
 //	moflo -set-conf -previews 3   save flags as the defaults in the config file
@@ -110,7 +111,7 @@ import (
 )
 
 const (
-	version       = "2026.12.11-1" // bumped with every build handed out
+	version       = "2026.12.22-3" // bumped with every build handed out
 	userAgent     = "moflo/" + version
 	sizeSlack     = 1024             // bytes; the API reports sizes in KB
 	stallTimeout  = 2 * time.Minute  // abort a download that stops sending data
@@ -159,6 +160,13 @@ type apiFile struct {
 	Primary     bool           `json:"primary"`
 	Hashes      map[string]any `json:"hashes"`
 	DownloadURL string         `json:"downloadUrl"`
+	Metadata    map[string]any `json:"metadata"` // "fp": "fp8", "format": "GGUF"...
+}
+
+// meta is a metadata field in lower case, "" if missing.
+func (f apiFile) meta(key string) string {
+	s, _ := f.Metadata[key].(string)
+	return strings.ToLower(strings.TrimSpace(s))
 }
 
 func (f apiFile) bytes() int64 { return int64(math.Round(f.SizeKB * 1024)) }
@@ -337,6 +345,7 @@ func (c *client) whoami(ctx context.Context) (string, error) {
 
 // likedModels pages through the account's liked models.
 func (c *client) likedModels(ctx context.Context, limit int) ([]apiModel, error) {
+	fmt.Fprintln(os.Stderr, "Getting your liked models from Civitai...")
 	q := url.Values{"favorites": {"true"}, "nsfw": {"true"}, "limit": {"100"}}
 	models, err := c.pageModels(ctx, q, limit)
 	if err != nil {
@@ -405,7 +414,21 @@ var pageFile = regexp.MustCompile(`(\d+),([0-9.]+),\\?"([^"\\/]+)\\?"`)
 // ones the API gives for some models, from the model's page on Civitai, where
 // they are. A name is taken only when the page has the same file id and size.
 func (c *client) realNames(ctx context.Context, models []apiModel) {
+	made := func(m apiModel) bool {
+		return slices.ContainsFunc(m.ModelVersions, func(v apiVersion) bool { return slices.ContainsFunc(v.Files, placeholder) })
+	}
+	total := 0
 	for _, m := range models {
+		if made(m) {
+			total++
+		}
+	}
+	count := counter{what: "Reading real file names from model pages", total: total}
+	defer count.end()
+	for _, m := range models {
+		if ctx.Err() != nil {
+			return
+		}
 		want := map[int64]*apiFile{}
 		for vi := range m.ModelVersions {
 			for fi := range m.ModelVersions[vi].Files {
@@ -417,8 +440,13 @@ func (c *client) realNames(ctx context.Context, models []apiModel) {
 		if len(want) == 0 {
 			continue
 		}
+		count.next()
 		page, err := c.getPage(ctx, fmt.Sprintf("%s/models/%d", c.base.String(), m.ID))
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
+			count.end()
 			fmt.Fprintf(os.Stderr, "note: could not read the file names of %q from its page: %v\n", m.Name, err)
 			continue
 		}
@@ -433,37 +461,65 @@ func (c *client) realNames(ctx context.Context, models []apiModel) {
 	}
 }
 
+// counter shows how far a run of requests has come: in place on a terminal,
+// otherwise as one line at the start.
+type counter struct {
+	what     string
+	n, total int
+	open     bool // the terminal line is not ended yet
+}
+
+func (p *counter) next() {
+	p.n++
+	if isTerminal(os.Stderr) {
+		fmt.Fprintf(os.Stderr, "\r%s: %d/%d", p.what, p.n, p.total)
+		p.open = true
+	} else if p.n == 1 {
+		fmt.Fprintf(os.Stderr, "%s (%d)...\n", p.what, p.total)
+	}
+}
+
+// end finishes the line, so other messages start on their own.
+func (p *counter) end() {
+	if p.open {
+		fmt.Fprintln(os.Stderr)
+		p.open = false
+	}
+}
+
 // likedVersions narrows each liked model to the versions the account liked.
 // Civitai's favorites list gives whole models, but a like (thumbs-up review)
-// belongs to one version; the account's reviews of a model say which. A model
-// with no version-level like found keeps all its versions (newest per base).
-func (c *client) likedVersions(ctx context.Context, models []apiModel) {
+// belongs to one version; the account's reviews say which, and asked for
+// without a model id they all come in one request. A model with no
+// version-level like found keeps all its versions (newest per base).
+func (c *client) likedVersions(ctx context.Context, models []apiModel) error {
+	if len(models) == 0 {
+		return nil
+	}
+	fmt.Fprintln(os.Stderr, "Getting which versions you liked...")
+	var resp struct {
+		Result struct {
+			Data struct {
+				JSON []struct {
+					ModelVersionID int64 `json:"modelVersionId"`
+					Recommended    bool  `json:"recommended"`
+				} `json:"json"`
+			} `json:"data"`
+		} `json:"result"`
+	}
+	err := c.getJSON(ctx, c.base.String()+"/api/trpc/resourceReview.getUserResourceReview?input="+url.QueryEscape(`{"json":{}}`), &resp)
+	if err != nil {
+		return err
+	}
+	liked := map[int64]bool{}
+	for _, r := range resp.Result.Data.JSON {
+		if r.Recommended {
+			liked[r.ModelVersionID] = true
+		}
+	}
 	var unsure []string
 	for i := range models {
 		m := &models[i]
-		in, _ := json.Marshal(map[string]any{"json": map[string]any{"modelId": m.ID}})
-		var resp struct {
-			Result struct {
-				Data struct {
-					JSON []struct {
-						ModelVersionID int64 `json:"modelVersionId"`
-						Recommended    bool  `json:"recommended"`
-					} `json:"json"`
-				} `json:"data"`
-			} `json:"result"`
-		}
-		err := c.getJSON(ctx, c.base.String()+"/api/trpc/resourceReview.getUserResourceReview?input="+url.QueryEscape(string(in)), &resp)
-		if ctx.Err() != nil {
-			return
-		}
-		liked := map[int64]bool{}
-		if err == nil {
-			for _, r := range resp.Result.Data.JSON {
-				if r.Recommended {
-					liked[r.ModelVersionID] = true
-				}
-			}
-		}
 		var keep []apiVersion
 		for _, v := range m.ModelVersions {
 			if liked[v.ID] {
@@ -480,6 +536,7 @@ func (c *client) likedVersions(ctx context.Context, models []apiModel) {
 		fmt.Fprintf(os.Stderr, "note: no liked version found for %d model(s), so their newest versions are used: %s\n",
 			len(unsure), strings.Join(unsure, "; "))
 	}
+	return nil
 }
 
 // getPage fetches a Civitai web page as text.
@@ -560,9 +617,10 @@ type index struct {
 
 func isModelFile(path string) bool { return modelExts[strings.ToLower(filepath.Ext(path))] }
 
-// buildIndex lists every file under root, following symlinked folders.
+// buildIndex lists every file under root, and under also (-download-to) when
+// that is not "", following symlinked folders.
 // Files whose path is in skip (the tool's own state file) are left out.
-func buildIndex(root string, skip map[string]bool) (*index, error) {
+func buildIndex(root, also string, skip map[string]bool) (*index, error) {
 	idx := &index{root: root, byName: map[string][]localFile{}, byHash: map[string][]localFile{},
 		shaByPath: map[string]string{}}
 	visited := map[string]bool{}
@@ -605,7 +663,10 @@ func buildIndex(root string, skip map[string]bool) (*index, error) {
 	if info, err := os.Stat(root); err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("models folder %s not found", root)
 	}
-	return idx, walk(root)
+	if err := walk(root); err != nil || also == "" {
+		return idx, err
+	}
+	return idx, walk(also)
 }
 
 func (idx *index) add(f localFile) {
@@ -617,6 +678,14 @@ func (idx *index) add(f localFile) {
 
 func (idx *index) rel(path string) string {
 	if r, err := filepath.Rel(idx.root, path); err == nil {
+		return r
+	}
+	return path
+}
+
+// show is a path as the report prints it: in full when outside the models folder.
+func (idx *index) show(path string) string {
+	if r := idx.rel(path); !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
 		return r
 	}
 	return path
@@ -814,7 +883,9 @@ func syncState(ctx context.Context, idx *index, st *stateFile, all bool, bases m
 		}
 	}
 	for rel := range st.Files {
-		if !seen[rel] {
+		// Files outside the models folder (-download-to) are not scanned every
+		// run: what is known about them is kept.
+		if !seen[rel] && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			delete(st.Files, rel)
 		}
 	}
@@ -863,6 +934,15 @@ func inBases(st *stateFile, idx *index, path string, bases map[string]bool, byNa
 	return false
 }
 
+// otherBase says whether a model file is clearly for a base model not in
+// bases: by the base on record for it, else a tag in its name or folder.
+func otherBase(st *stateFile, idx *index, path string, bases map[string]bool) bool {
+	if e := st.Files[idx.rel(path)]; e != nil && e.Base != "" {
+		return !bases[e.Base]
+	}
+	return carriesTag(path, knownTags) && !carriesTag(path, bases)
+}
+
 // ---------------------------------------------------------- -checksum-only
 
 // fileID is the Civitai file id on record for a file, 0 if none.
@@ -881,7 +961,7 @@ func fileID(e *fileState) int64 {
 // the checksum; when it cannot be reached, only the state file is checked.
 // Unless allBases, only files of the base models in bases are checked.
 func verifyAll(ctx context.Context, c *client, root, statePath string, st *stateFile, maxModels int, dryRun bool, bases map[string]bool, allBases bool) int {
-	idx, err := buildIndex(root, map[string]bool{statePath: true, statePath + ".tmp": true})
+	idx, err := buildIndex(root, "", map[string]bool{statePath: true, statePath + ".tmp": true})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -1161,8 +1241,9 @@ type hashJob struct {
 
 // copyCandidates lists files that look like copies of each other (the same
 // size in one models folder, and the same name once base model tags are taken
-// off) and have no checksum on record yet.
-func copyCandidates(idx *index) []hashJob {
+// off) and have no checksum on record yet. Only pairs with at least one file
+// that want accepts (nil: every pair).
+func copyCandidates(idx *index, want func(path string) bool) []hashJob {
 	type key struct {
 		top  string
 		size int64
@@ -1184,7 +1265,8 @@ func copyCandidates(idx *index) []hashJob {
 				continue
 			}
 			for _, o := range group {
-				if o.path != l.path && untagged(o.path) == untagged(l.path) {
+				if o.path != l.path && untagged(o.path) == untagged(l.path) &&
+					(want == nil || want(l.path) || want(o.path)) {
 					out = append(out, hashJob{l, fmt.Sprintf("looks like a copy of %s (same size, same name apart "+
 						"from the base model tag); if it is, one of the two can go", idx.rel(o.path))})
 					break
@@ -1197,9 +1279,12 @@ func copyCandidates(idx *index) []hashJob {
 
 // ambiguousCandidates lists files with no checksum on record that may be a
 // liked file under another name, and the files whose name and size fit more
-// than one liked file (unsure: left alone unless checksummed).
-func ambiguousCandidates(idx *index, models []apiModel) ([]hashJob, map[string]bool) {
+// than one liked file (unsure: left alone unless checksummed). Unless
+// allBases, only what matters to the base models in bases: the liked files of
+// other bases are not downloaded, so nothing has to be told apart from them.
+func ambiguousCandidates(idx *index, st *stateFile, models []apiModel, bases map[string]bool, allBases bool) ([]hashJob, map[string]bool) {
 	claims := map[string]map[string]bool{} // local path -> liked files that fit it by name and size
+	wanted := map[string]bool{}            // local path -> one of those is of a base in bases
 	shared := sharedNames(models)
 	type liked struct {
 		size  int64
@@ -1208,7 +1293,7 @@ func ambiguousCandidates(idx *index, models []apiModel) ([]hashJob, map[string]b
 	var withSum []liked
 	for _, m := range models {
 		for _, v := range m.ModelVersions {
-			f, ok := modelFile(v)
+			f, ok := versionFile(v, m.Type, idx, st, typeDir(m.Type))
 			if !ok {
 				continue
 			}
@@ -1220,7 +1305,8 @@ func ambiguousCandidates(idx *index, models []apiModel) ([]hashJob, map[string]b
 			if tag != "" {
 				label += " [" + tag + "]"
 			}
-			if f.sha256() != "" && f.bytes() > 0 {
+			selected := allBases || bases[tag]
+			if selected && f.sha256() != "" && f.bytes() > 0 {
 				withSum = append(withSum, liked{f.bytes(), label})
 			}
 			save, _ := saveName(m, v, f, shared)
@@ -1231,6 +1317,9 @@ func ambiguousCandidates(idx *index, models []apiModel) ([]hashJob, map[string]b
 							claims[l.path] = map[string]bool{}
 						}
 						claims[l.path][label] = true
+						if selected {
+							wanted[l.path] = true
+						}
 					}
 				}
 			}
@@ -1248,6 +1337,9 @@ func ambiguousCandidates(idx *index, models []apiModel) ([]hashJob, map[string]b
 	unsure := map[string]bool{}
 	for _, l := range idx.all {
 		if idx.shaByPath[l.path] != "" || !isModelFile(l.path) {
+			continue
+		}
+		if !allBases && !wanted[l.path] && (len(claims[l.path]) > 1 || otherBase(st, idx, l.path, bases)) {
 			continue
 		}
 		if len(claims[l.path]) > 1 {
@@ -2098,7 +2190,7 @@ func sharedNames(models []apiModel) map[string]int {
 	ids := map[string]map[string]bool{}
 	for _, m := range models {
 		for _, v := range m.ModelVersions {
-			if f, ok := modelFile(v); ok {
+			if f, ok := wantedFile(v, m.Type); ok {
 				k := strings.ToLower(f.Name)
 				if ids[k] == nil {
 					ids[k] = map[string]bool{}
@@ -2496,6 +2588,7 @@ type candidate struct {
 type planOptions struct {
 	bases    map[string]bool
 	all      bool
+	cliBases bool // bases come from -base: files of other bases are not looked into
 	rename   bool
 	previews int
 	unsure   map[string]bool // files that fit several liked files by name and size, with no checksum
@@ -2509,6 +2602,21 @@ type planOptions struct {
 	update       map[string]string // modelKey -> "keep" or "never"; "replace" when not listed
 	removing     map[string]bool   // copies and leftovers this run removes first
 	links        []os.FileInfo     // files symbolic links point to: never renamed or replaced
+	downloadTo   string            // -download-to: every download goes straight in this folder; "" = the models folder
+}
+
+// destFor is where a file of this name is downloaded to.
+func (o planOptions) destFor(idx *index, dir, tag, name string) string {
+	if o.downloadTo != "" {
+		return filepath.Join(o.downloadTo, name)
+	}
+	return filepath.Join(idx.root, dir, tagSubdir(tag), name)
+}
+
+// inDownloadTo says whether the file is directly in the -download-to folder.
+func (o planOptions) inDownloadTo(path string) bool {
+	real, err := filepath.EvalSymlinks(filepath.Dir(path))
+	return err == nil && real == o.downloadTo
 }
 
 // updateFor is what a newer version of this liked model does.
@@ -2584,24 +2692,166 @@ func cleanFile(f apiFile) (apiFile, bool) {
 	return f, true
 }
 
-// versionFile picks the file of a version to have: of a version offered in
-// several variants (bf16, fp8...), the one already on disk in dir by its exact
-// size, else the one modelFile picks.
-func versionFile(v apiVersion, idx *index, dir string) (apiFile, bool) {
-	prefix := filepath.Join(idx.root, dir) + string(filepath.Separator)
+// preferTypes are the kinds of file to download when a version has several,
+// best first (-prefer); preferByBase has the config's choice per base tag.
+var preferTypes []string
+var preferByBase = map[string][]string{}
+
+func parsePrefer(spec string) []string {
+	var out []string
+	for _, p := range strings.Split(spec, ",") {
+		if p = strings.ToLower(strings.TrimSpace(p)); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func preferFor(v apiVersion) []string {
+	if p, ok := preferByBase[baseTag(v.BaseModel)]; ok {
+		return p
+	}
+	return preferTypes
+}
+
+// precisions are the -prefer words Civitai has a field for.
+var precisions = map[string]bool{"fp4": true, "fp8": true, "fp16": true, "bf16": true, "fp32": true, "fp64": true,
+	"int4": true, "int8": true, "nf4": true}
+
+// isType says whether a file is of a -prefer type. A GGUF named after the
+// precision it was made from (x_bf16-Q4_0.gguf) is not of that precision.
+func (f apiFile) isType(want string) bool {
+	gguf := strings.EqualFold(filepath.Ext(f.Name), ".gguf") || f.meta("format") == "gguf"
+	if want == "gguf" {
+		return gguf
+	}
+	if precisions[want] {
+		if gguf {
+			return false
+		}
+		if fp := f.meta("fp"); fp != "" {
+			return fp == want
+		}
+	}
+	return hasWord(strings.ToLower(strings.TrimSuffix(f.Name, filepath.Ext(f.Name))), want)
+}
+
+// hasWord says whether word is in s with no letter or digit right beside it.
+func hasWord(s, word string) bool {
+	alnum := func(b byte) bool { return b >= 'a' && b <= 'z' || b >= '0' && b <= '9' }
+	for from := 0; ; {
+		i := strings.Index(s[from:], word)
+		if i < 0 {
+			return false
+		}
+		i += from
+		end := i + len(word)
+		if (i == 0 || !alnum(s[i-1])) && (end == len(s) || !alnum(s[end])) {
+			return true
+		}
+		from = i + 1
+	}
+}
+
+// Civitai file types that come along with a model and are not the model.
+var companionTypes = map[string]bool{"vae": true, "textencoder": true, "config": true, "trainingdata": true, "negative": true}
+
+// variants lists the files of a version that are the model itself, in its
+// several forms (bf16, fp8, GGUF...), Civitai's primary file first. File types
+// moFlo does not know count as the model.
+func variants(v apiVersion, modelType string) []apiFile {
+	squash := func(s string) string { return strings.ToLower(strings.ReplaceAll(s, " ", "")) }
+	var out []apiFile
 	for _, f := range v.Files {
-		if f.Type != "Model" && f.Type != "Pruned Model" || f.bytes() == 0 {
+		if t := squash(f.Type); !f.Primary && companionTypes[t] && t != squash(modelType) {
+			continue
+		}
+		cf, ok := cleanFile(f)
+		if !ok || !isModelFile(cf.Name) {
+			continue
+		}
+		if f.Primary {
+			out = slices.Insert(out, 0, cf)
+		} else {
+			out = append(out, cf)
+		}
+	}
+	return out
+}
+
+// preferredFile picks the file of the best -prefer type a version has: of
+// several of one type the primary file, else the smallest.
+func preferredFile(v apiVersion, modelType string) (apiFile, bool) {
+	files := variants(v, modelType)
+	for _, want := range preferFor(v) {
+		var best apiFile
+		found := false
+		for _, f := range files {
+			if !f.isType(want) {
+				continue
+			}
+			if !found || !best.Primary && f.bytes() > 0 && (best.bytes() == 0 || f.bytes() < best.bytes()) {
+				best, found = f, true
+			}
+		}
+		if found {
+			return best, true
+		}
+	}
+	return apiFile{}, false
+}
+
+// wantedFile is the file of a version to download: of a preferred type if it
+// has one, else the one modelFile picks.
+func wantedFile(v apiVersion, modelType string) (apiFile, bool) {
+	if f, ok := preferredFile(v, modelType); ok {
+		return f, true
+	}
+	return modelFile(v)
+}
+
+// versionFile picks the file of a version to have: of a version offered in
+// several variants (bf16, fp8...), the one already on disk, else wantedFile's.
+// On disk means the checksum on record, else the Civitai file id on record,
+// else the exact size in a folder for that type of model (dir).
+func versionFile(v apiVersion, modelType string, idx *index, st *stateFile, dir string) (apiFile, bool) {
+	files := variants(v, modelType)
+	for _, f := range files {
+		if sha := f.sha256(); sha != "" && len(idx.byHash[sha]) > 0 {
+			return f, true
+		}
+	}
+	differ := func(l localFile, f apiFile) bool {
+		want, got := f.sha256(), idx.shaByPath[l.path]
+		return want != "" && got != "" && want != got
+	}
+	for _, f := range files {
+		for _, l := range idx.all {
+			if f.ID != 0 && fileID(st.Files[idx.rel(l.path)]) == f.ID && !differ(l, f) {
+				return f, true
+			}
+		}
+	}
+	dirs := []string{dir}
+	if dir == "checkpoints" { // diffusion models without the rest are kept apart
+		dirs = append(dirs, "diffusion_models", "unet")
+	}
+	for _, f := range files {
+		if f.bytes() == 0 {
 			continue
 		}
 		for _, l := range idx.all {
-			if strings.HasPrefix(l.path, prefix) && isModelFile(l.path) && sizeExact(l.size, f.bytes()) {
-				if cf, ok := cleanFile(f); ok {
-					return cf, true
+			if !isModelFile(l.path) || !sizeExact(l.size, f.bytes()) || differ(l, f) {
+				continue
+			}
+			for _, d := range dirs {
+				if strings.HasPrefix(l.path, filepath.Join(idx.root, d)+string(filepath.Separator)) {
+					return f, true
 				}
 			}
 		}
 	}
-	return modelFile(v)
+	return wantedFile(v, modelType)
 }
 
 func versionLabel(v apiVersion) string {
@@ -2637,7 +2887,7 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 			it.status, it.found = stHave, l.path
 			it.ver, it.file = cd.ver, cd.file // the version on disk, not the newest: its ids get recorded
 			it.images = previewImages(cd.ver, cands)
-			it.note = idx.rel(l.path) + how
+			it.note = idx.show(l.path) + how
 			if i > 0 {
 				it.note += fmt.Sprintf("; that is version %q, the newest is %q", cd.ver.Name, target.ver.Name)
 				if mode == updNever {
@@ -2765,7 +3015,11 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 		//    "replace"; "keep" cannot have both under one name.
 		swapAt := ""
 		for _, l := range idx.byName[strings.ToLower(target.tagged)] {
-			if tagMode == "folder" && !noTag(target.tag) && !strings.EqualFold(filepath.Base(filepath.Dir(l.path)), target.tag) {
+			if opt.downloadTo != "" {
+				if !opt.inDownloadTo(l.path) {
+					continue // the same name in another folder is not in the way
+				}
+			} else if tagMode == "folder" && !noTag(target.tag) && !strings.EqualFold(filepath.Base(filepath.Dir(l.path)), target.tag) {
 				continue
 			}
 			if sure, isOlder := olderAt[l.path]; isOlder {
@@ -2822,6 +3076,9 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 				if cd.file.sha256() != "" && idx.shaByPath[l.path] != "" {
 					continue // both checksums known and step 4 found them different
 				}
+				if opt.cliBases && otherBase(st, idx, l.path, opt.bases) {
+					continue // another base model's file, not checksummed with -base
+				}
 				it.status = stAlone
 				if cd.file.sha256() == "" {
 					it.note = fmt.Sprintf("%s is the same size and Civitai gave no checksum to tell them apart", idx.rel(l.path))
@@ -2832,7 +3089,8 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 			}
 		}
 		// 6. Missing: download the newest version for this base model.
-		key := strings.ToLower(filepath.Join(dir, tagSubdir(target.tag), target.tagged))
+		dest := opt.destFor(idx, dir, target.tag, target.tagged)
+		key := strings.ToLower(dest)
 		u, err := url.Parse(target.file.DownloadURL)
 		switch {
 		case err != nil || !strings.EqualFold(u.Host, c.base.Host) || u.Scheme != c.base.Scheme:
@@ -2843,7 +3101,7 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 		default:
 			planned[key] = it.model.Name
 			it.status = stGet
-			it.dest = filepath.Join(idx.root, dir, tagSubdir(target.tag), target.tagged)
+			it.dest = dest
 			if swapAt != "" {
 				it.dest, it.swap = swapAt, true // where the older version is, under the same name
 			}
@@ -2858,6 +3116,11 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 			if target.why != "" {
 				it.note = joinNote(it.note, "named from the model: "+target.why)
 			}
+			if want := preferFor(target.ver); len(want) > 0 && len(variants(target.ver, it.model.Type)) > 1 {
+				if _, ok := preferredFile(target.ver, it.model.Type); !ok {
+					it.note = joinNote(it.note, "has no "+strings.Join(want, " or ")+" file (-prefer), so Civitai's main file is taken")
+				}
+			}
 		}
 		return it
 	}
@@ -2869,7 +3132,7 @@ func plan(c *client, idx *index, st *stateFile, models []apiModel, opt planOptio
 		var order []string
 		groups := map[string][]candidate{}
 		for _, v := range m.ModelVersions {
-			f, ok := versionFile(v, idx, dir)
+			f, ok := versionFile(v, m.Type, idx, st, dir)
 			if !ok {
 				continue
 			}
@@ -3086,6 +3349,7 @@ type localStats struct {
 	found, guessed, failed int
 	left                   []leftFile // model files still without a known base, and why
 	notLooked              int        // -local off: files no liked model accounts for, base unknown
+	skipped                int        // -local with -base: files not looked up, being of another or an unknown base
 }
 
 // guessBase reads the base model from a safetensors file's own metadata, as
@@ -3205,6 +3469,16 @@ func lookupLocal(ctx context.Context, c *client, idx *index, st *stateFile, res 
 		}
 		todo = append(todo, l)
 	}
+	// With -base, only files that are known to be for those bases are read.
+	skip := map[string]bool{}
+	if enabled && opt.cliBases {
+		for _, l := range todo {
+			if !inBases(st, idx, l.path, opt.bases, nil) {
+				skip[l.path] = true
+				ls.skipped++
+			}
+		}
+	}
 
 	if enabled {
 		// Checksum what has none yet.
@@ -3212,7 +3486,7 @@ func lookupLocal(ctx context.Context, c *client, idx *index, st *stateFile, res 
 		var hashBytes int64
 		need := func(e *fileState) bool { return e.SHA256 == "" && !e.NotOnCivitai && e.VersionID == 0 }
 		for _, l := range todo {
-			if need(st.Files[idx.rel(l.path)]) {
+			if need(st.Files[idx.rel(l.path)]) && !skip[l.path] {
 				hashN++
 				hashBytes += l.size
 			}
@@ -3223,7 +3497,7 @@ func lookupLocal(ctx context.Context, c *client, idx *index, st *stateFile, res 
 		done := 0
 		for _, l := range todo {
 			e := st.Files[idx.rel(l.path)]
-			if !need(e) {
+			if !need(e) || skip[l.path] {
 				continue
 			}
 			done++
@@ -3249,12 +3523,14 @@ func lookupLocal(ctx context.Context, c *client, idx *index, st *stateFile, res 
 		var v *hashVersion
 		why := ""
 		switch {
-		case e.VersionID != 0 && (!enabled || e.Base == "" || opt.previews == 0 || previewExists(l.path, opt.previews)):
+		case e.VersionID != 0 && (!enabled || skip[l.path] || e.Base == "" || opt.previews == 0 || previewExists(l.path, opt.previews)):
 			// Known from an earlier run and nothing to fetch: no need to ask.
 			v = &hashVersion{apiVersion: apiVersion{ID: e.VersionID, BaseModel: e.BaseName, Name: e.VersionName}}
 			v.Model.Name, v.Model.Type = e.Model, e.ModelType
 		case !enabled:
 			why = "not looked up on Civitai (-local does that)"
+		case skip[l.path] && !e.NotOnCivitai:
+			why = "not looked up on Civitai: nothing says it is for the -base models (-local without -base looks it up)"
 		case e.NotOnCivitai:
 			why = "Civitai does not know it (nothing there has this checksum)"
 		case e.SHA256 == "":
@@ -3582,7 +3858,7 @@ func (c *client) fetchWithRetry(ctx context.Context, it item, tty bool) (string,
 		}
 		last = err
 		var he *httpError
-		if errors.Is(err, errChecksum) || errors.Is(err, errWall) || (errors.As(err, &he) && !he.retryable()) {
+		if errors.Is(err, errChecksum) || errors.Is(err, errWall) || errors.Is(err, syscall.ENOSPC) || (errors.As(err, &he) && !he.retryable()) {
 			return "", err
 		}
 		if attempt < maxAttempts {
@@ -3727,6 +4003,7 @@ type confBase struct {
 	Name     string                `json:"name"`
 	Download *bool                 `json:"download"` // null: not chosen yet
 	Previews *int                  `json:"previews"`
+	Prefer   *string               `json:"prefer"` // null: the setting
 	Models   map[string]*confModel `json:"models"` // by Civitai model id
 }
 
@@ -3743,7 +4020,7 @@ type config struct {
 }
 
 // Flags that are not settings: they steer the config itself.
-var notSettings = map[string]bool{"config": true, "print-config": true, "set-conf": true, "reconfig": true, "base": true, "version": true, "checksum-only": true}
+var notSettings = map[string]bool{"config": true, "print-config": true, "set-conf": true, "reconfig": true, "base": true, "version": true, "checksum-only": true, "download-to": true}
 
 // Settings of flags that are gone, dropped from the file quietly: "latest"
 // (every run now checks for newer versions; per model "update" decides).
@@ -3757,7 +4034,7 @@ var cliOnly = map[string]bool{"rename": true, "rename-only": true, "restore-name
 var configAbout = []string{
 	"moFlo config. Flags on the command line win for that run; add -set-conf to save them here.",
 	"settings: the default of every flag (see help). newBaseModels: \"ask\", \"download\" or \"skip\", for a base model that turns up in your likes for the first time.",
-	"bases: per base model, \"download\" true or false (null: not chosen yet, asked about); \"previews\" overrides the setting for that base (null = use the setting).",
+	"bases: per base model, \"download\" true or false (null: not chosen yet, asked about); \"previews\" and \"prefer\" override the setting for that base (null = use the setting).",
 	"bases.<base>.models: the liked models met so far, by Civitai model id. Set \"download\": false on one to stop it being downloaded for that base. The tool writes the rest.",
 	"bases.<base>.models.<id>.update: what a newer version than the one on disk does, checked every run: \"replace\" (download it, remove the older one and its previews once the new file checks out), \"keep\" (download it, keep both) or \"never\" (stay with the version you have).",
 }
@@ -4076,7 +4353,7 @@ func (c *config) adopt(disk *config) {
 			c.Bases[k] = db
 			continue
 		}
-		mb.Download, mb.Previews = db.Download, db.Previews
+		mb.Download, mb.Previews, mb.Prefer = db.Download, db.Previews, db.Prefer
 		for id, dm := range db.Models {
 			if mm := mb.Models[id]; mm != nil {
 				mm.Download, mm.Update = dm.Download, dm.Update
@@ -4493,6 +4770,10 @@ func run() int {
 		"saved as a default, since workflows and other programs refer to files by name)")
 	restoreNames := flag.Bool("restore-names", false, "give model files moFlo renamed back Civitai's file name, in the folder they are\n"+
 		"in now (with their previews and info files); -n lists them. Nothing else is done")
+	downloadTo := flag.String("download-to", "", "put downloads straight into this folder (it must exist), without checking disk\n"+
+		"space. Only what is neither in the models folder nor in there is downloaded, and\n"+
+		"files you have are left as they are, except older versions a newer one replaces\n"+
+		"(\"update\" in the config). This run only; never saved as a default")
 	previews := flag.Int("previews", 1, "preview images to keep per model file; the first is the one ComfyUI shows,\n"+
 		"extras are saved as <name>.preview-2.jpg and so on for you to choose from (0 = none)")
 	renameOnly := flag.Bool("rename-only", false, "only rename model files you already have to the tagged form (liked models of any\n"+
@@ -4509,12 +4790,13 @@ func run() int {
 	checksum := flag.Bool("checksum", false, "checksum every model file that has no checksum on record (slow, once per file).\n"+
 		"Without it, downloads, -local files, and files that could be a liked file or a copy\n"+
 		"of another are checksummed; that is enough to catch copies and tell files apart.\n"+
-		"With -base, only files of those base models")
+		"With -base, only files of those base models (also for the ones it would do anyway)")
 	checksumOnly := flag.Bool("checksum-only", false, "only checksum every model file, even ones with a checksum on record, and check\n"+
 		"each against the state file and Civitai; no downloads, renames or previews.\n"+
 		"With -base, only files of those base models")
 	local := flag.Bool("local", false, "also look up model files that are not liked models on Civitai by checksum, so they\n"+
-		"get tagged and previewed too (the first run checksums them all, which is slow)")
+		"get tagged and previewed too (the first run checksums them all, which is slow).\n"+
+		"With -base, only files whose name, folder or record says they are for those bases")
 	guess := flag.Bool("guess", false, "tag model files Civitai does not know (your own trainings, files from elsewhere)\n"+
 		"by the base model their own metadata names, when it names one")
 	maxModels := flag.Int("max", 1000, "refuse to act on a likes list longer than this")
@@ -4527,6 +4809,10 @@ func run() int {
 		"           or another liked model uses it too: then the model's name and version\n"+
 		"  model    the model's name and version, always (with -rename, files you have are\n"+
 		"           renamed too; saved ComfyUI workflows refer to files by name)")
+	prefer := flag.String("prefer", "", "kinds of file to download when a version has several, comma separated, best first:\n"+
+		"fp8, bf16, fp16, int8, nf4, gguf, or a word in the file name (q8_0). Without a\n"+
+		"match, or when empty, Civitai's main file. A version you have in any form is not\n"+
+		"downloaded again in another")
 	tagFlag := flag.String("tag", "front", "where the base model tag goes in file names:\n"+
 		"  front   flux1_dev_name.safetensors\n"+
 		"  end     name_flux1_dev.safetensors\n"+
@@ -4611,6 +4897,14 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "-tag must be one of %s\n", strings.Join(tagModes, ", "))
 		return 2
 	}
+	preferTypes = parsePrefer(*prefer)
+	if !onCLI["prefer"] {
+		for k, b := range cfg.Bases {
+			if b.Prefer != nil {
+				preferByBase[keyTag(k)] = parsePrefer(*b.Prefer)
+			}
+		}
+	}
 	if flag.NArg() > 0 {
 		fmt.Fprintln(os.Stderr, "unexpected argument:", flag.Arg(0))
 		return 2
@@ -4652,6 +4946,41 @@ func run() int {
 			fmt.Fprintln(os.Stderr, "note: -rename is ignored with -previews-only")
 			*rename = false
 		}
+	}
+
+	if onCLI["download-to"] {
+		for _, f := range []struct {
+			name string
+			on   bool
+		}{{"rename", *rename}, {"rename-only", *renameOnly}, {"restore-names", *restoreNames},
+			{"previews-only", *previewsOnly}, {"checksum-only", *checksumOnly}} {
+			if f.on {
+				fmt.Fprintf(os.Stderr, "-download-to does not go together with -%s\n", f.name)
+				return 2
+			}
+		}
+		for _, f := range []struct {
+			name string
+			on   *bool
+		}{{"local", local}, {"guess", guess}, {"preview-info", previewInfo}} {
+			if *f.on {
+				fmt.Fprintf(os.Stderr, "note: -%s is ignored with -download-to\n", f.name)
+				*f.on = false
+			}
+		}
+		dir, err := filepath.Abs(*downloadTo)
+		if err == nil {
+			dir, err = filepath.EvalSymlinks(dir)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "-download-to:", err)
+			return 2
+		}
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() || *downloadTo == "" {
+			fmt.Fprintf(os.Stderr, "-download-to: %q is not a folder\n", *downloadTo)
+			return 2
+		}
+		*downloadTo = dir
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -4739,7 +5068,14 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "could not get the liked models:", err)
 		return 1
 	}
-	c.likedVersions(ctx, models)
+	if err := c.likedVersions(ctx, models); err != nil {
+		if ctx.Err() != nil {
+			fmt.Fprintln(os.Stderr, "\nInterrupted.")
+			return 130
+		}
+		fmt.Fprintln(os.Stderr, "could not get which versions you liked, so nothing was done:", err)
+		return 1
+	}
 	if !onCLI["base"] { // which base models: from the config, asking about new ones
 		changed, err := cfg.chooseBases(likedBases(models), *reconfig, *yes)
 		if err != nil {
@@ -4757,7 +5093,7 @@ func run() int {
 	}
 
 	scanStart := time.Now()
-	idx, err := buildIndex(root, map[string]bool{statePath: true, statePath + ".tmp": true})
+	idx, err := buildIndex(root, *downloadTo, map[string]bool{statePath: true, statePath + ".tmp": true})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -4772,9 +5108,9 @@ func run() int {
 	st.saveOrWarn()
 
 	opt := planOptions{rename: *rename, previews: *previews,
-		blocked: cfg.blocked(), update: cfg.updates(), basePreviews: map[string]int{}}
+		blocked: cfg.blocked(), update: cfg.updates(), basePreviews: map[string]int{}, downloadTo: *downloadTo}
 	if onCLI["base"] {
-		opt.bases, opt.all = cliBases, cliAll
+		opt.bases, opt.all, opt.cliBases = cliBases, cliAll, !cliAll
 	} else {
 		opt.bases = cfg.enabled()
 		opt.offPreviews = true
@@ -4785,7 +5121,11 @@ func run() int {
 		}
 	}
 	fmt.Printf("Liked models: %d\n", len(models))
-	fmt.Printf("Files under %s: %d (%s)\n", root, len(idx.all), human(idx.bytes))
+	under := root
+	if *downloadTo != "" {
+		under += " and " + *downloadTo
+	}
+	fmt.Printf("Files under %s: %d (%s)\n", under, len(idx.all), human(idx.bytes))
 	if opt.all {
 		fmt.Println("Base models: all")
 	} else {
@@ -4819,8 +5159,16 @@ func run() int {
 	// downloads someone else finished: cleaned up, and left out of the plan.
 	// Checksums moFlo wants on its own (-checksum has done the rest already):
 	// asked first, with the reason for each file.
-	jobs := copyCandidates(idx)
-	ambJobs, unsure := ambiguousCandidates(idx, models)
+	// Not with -download-to, which leaves the files you have alone.
+	var jobs []hashJob
+	if *downloadTo == "" {
+		var want func(string) bool
+		if !cliAll {
+			want = func(path string) bool { return inBases(st, idx, path, cliBases, nil) }
+		}
+		jobs = copyCandidates(idx, want)
+	}
+	ambJobs, unsure := ambiguousCandidates(idx, st, models, cliBases, cliAll)
 	at := map[string]int{}
 	for i, j := range jobs {
 		at[j.l.path] = i
@@ -4839,8 +5187,11 @@ func run() int {
 			return 130
 		}
 	}
-	copies := groupCopies(idx)
-	stale := staleParts(idx)
+	var copies []copyGroup
+	var stale []localFile
+	if *downloadTo == "" {
+		copies, stale = groupCopies(idx), staleParts(idx)
+	}
 	var cleanBytes int64
 	gone := map[string]bool{}
 	for _, g := range copies {
@@ -4944,6 +5295,13 @@ func run() int {
 			kept = append(kept, it)
 		}
 		items = kept
+	}
+	if *downloadTo != "" { // only downloads: files you have are left as they are
+		for i := range items {
+			if items[i].status == stHave {
+				items[i].thumbs, items[i].rename = nil, ""
+			}
+		}
 	}
 	if !*dryRun {
 		cfg.saveOrWarn() // the plan for every liked model, before anything happens
@@ -5097,6 +5455,9 @@ func run() int {
 			parts = append(parts, fmt.Sprintf("%d tagged from their own metadata", ls.guessed))
 		}
 		fmt.Printf("\nOther model files: %s.\n", strings.Join(parts, ", "))
+		if ls.skipped > 0 {
+			fmt.Printf("%d of other or unknown base models not checksummed or looked up; -local without -base does.\n", ls.skipped)
+		}
 		if len(ls.left) > 0 {
 			fmt.Printf("\nLeft untagged, base model unknown (%d):\n", len(ls.left))
 			for _, lf := range ls.left {
@@ -5247,7 +5608,7 @@ func run() int {
 			kind += ", early access until " + eaUntil(it.ver.EarlyAccessEndsAt)
 		}
 		line := fmt.Sprintf("%s%s [%s]  ->  %s  (%s)", it.model.Name, versionLabel(it.ver),
-			kind, idx.rel(it.dest), human(it.file.bytes()))
+			kind, idx.show(it.dest), human(it.file.bytes()))
 		if n := len(it.thumbs); n > 0 {
 			line += fmt.Sprintf(" + %d preview(s)", n)
 		}
@@ -5268,7 +5629,11 @@ func run() int {
 		fmt.Println("\nNothing to do.")
 		return 0
 	}
-	free, haveFree := freeBytes(root)
+	var free int64
+	haveFree := false
+	if *downloadTo == "" { // -download-to: no disk space check
+		free, haveFree = freeBytes(root)
+	}
 	if count > 0 {
 		fmt.Printf("\nTotal to download: %s", human(need))
 		if haveFree {
@@ -5332,7 +5697,7 @@ func run() int {
 				continue
 			}
 			saved++
-			fmt.Printf("    preview %d  ->  %s\n", tj.slot, idx.rel(path))
+			fmt.Printf("    preview %d  ->  %s\n", tj.slot, idx.show(path))
 			if meta := c.imageMeta(ctx, tj.img, it.model.Creator.Username); meta != nil {
 				if err := writeImageInfo(path, tj.url, meta); err != nil {
 					failed = append(failed, fmt.Sprintf("settings for preview %d of %s: %v", tj.slot, label(it), err))
@@ -5469,7 +5834,7 @@ func run() int {
 			continue
 		}
 		done++
-		fmt.Printf("\n[%d/%d] %s  ->  %s\n", done, count, label(it), idx.rel(it.dest))
+		fmt.Printf("\n[%d/%d] %s  ->  %s\n", done, count, label(it), idx.show(it.dest))
 		sum, err := c.fetchWithRetry(ctx, it, tty)
 		if ctx.Err() != nil {
 			fmt.Fprintln(os.Stderr, "\nInterrupted. The partial file is kept and the next run resumes it.")
@@ -5500,6 +5865,10 @@ func run() int {
 				cfg.note(it, "download failed: "+err.Error(), "")
 			}
 			cfg.saveOrWarn()
+			if errors.Is(err, syscall.ENOSPC) {
+				fmt.Fprintf(os.Stderr, "\nThe disk is full: stopped, %d model(s) not tried. The partial file is kept and the next run resumes it.\n", count-done)
+				break
+			}
 			continue
 		}
 		delete(st.EarlyAccess, vid)
