@@ -244,6 +244,7 @@ Three controller nodes that change settings on other nodes right before each que
 Each setting has a mode: **off** (leave it alone), **sweep** (step through the list, one value per run) or **random** (pick one each run). The values are written into the target node's own widgets, so the workflow saved in each image shows what was really used, and a filename prefix like `%CheckpointLoaderSimple.ckpt_name%_%KSampler.steps%` labels the images.
 
 - **One counter for all of them.** Every sweep node in a workflow shares one counter and together they cover every combination. The status line shows the total ("12 combinations, set Run count to 12") and what the next run will use. **restart sweep** starts over from the first combination.
+- **Images recreate themselves.** The workflow saved in an image holds the values its run used, with the sweep nodes switched off, so dropping the image into ComfyUI and pressing Run makes the same image. Images saved before this get their sweeps switched off when you load them. Tick **enabled** to sweep again. Workflow `.json` files keep their sweeps on. A seed set to *randomize* keeps the image's seed for the first Run and changes after that.
 - **The model changes slowest.** Checkpoint Sweep always comes first, so each model is loaded once and everything else is swept with it, rather than reloading a model every run. Among the other sweep nodes, the one highest on the canvas changes slowest.
 - **Which nodes it drives.** With nothing wired in, a sweep node drives every matching node in the workflow. To drive just one (say, the base checkpoint and not a refiner), wire that node's outputs through the sweep node: Checkpoint Sweep passes MODEL / CLIP / VAE through, Sampler Sweep passes LATENT through.
 - **Lists.** Names: a comma list, or patterns such as `sdxl1/*`, `*juggernaut*`, `dpmpp_*`. `*` or empty means every one the loader lists. Numbers: `20,30,40` or ranges `20-40:5` (from-to:step).
@@ -542,6 +543,7 @@ moflo -yes               # no question asked
 moflo -reconfig          # pick again which base models are downloaded
 moflo -base pony         # only Pony models, this run
 moflo -base sdxl1,sd1    # only these base models, this run
+moflo -download-to /mnt/usb/models -base pony   # put what is missing in that folder, this run
 moflo -set-conf -previews 3 -tag folder   # save these as the defaults in the config file
 moflo -previews 4        # keep up to 4 preview images per model
 moflo -previews-only     # only fetch missing previews for models you have
@@ -564,17 +566,19 @@ Start with `-n` to see the plan before anything is written. Ctrl+C stops cleanly
 | --- | --- | --- |
 | `-models` | `~/ComfyUI/models` | ComfyUI models folder |
 | `-base` | from the config | Base models to handle this run (downloads, renames, previews), comma separated, as tags (`flux1_dev`) or Civitai names (`"Flux.1 D"`); `all` handles every base. Without it, the config's choice applies. |
+| `-download-to` | | Put downloads in this folder instead, this run only; see [Downloading somewhere else](#downloading-somewhere-else) |
 | `-tag` | `front` | Where the base model tag goes in file names; see [File names](#file-names). |
 | `-name` | `civitai` | What downloaded files are called: `civitai`, `auto` or `model`; see [File names](#file-names). |
+| `-prefer` | | Kinds of file to download when a version has several, best first; see [Preferred file types](#preferred-file-types) |
 | `-previews` | `1` | Preview images to keep per model file (`0` for none) |
 | `-previews-only` | off | Only fetch missing previews for liked models already on disk |
 | `-preview-info` | off | Also save generation settings for preview pictures already on disk that have none; see [Previews](#what-it-does) |
 | `-rename` | off | Also rename files you already have to the tagged form. This run only: never saved by `-set-conf`, and dropped from the config file if it is there |
 | `-rename-only` | off | Only rename; no downloads, no previews. This run only, like `-rename` |
 | `-restore-names` | off | Give model files moFlo renamed the name they had before, in the folder they are in now; see [Getting old names back](#getting-old-names-back) |
-| `-local` | off | Also look up model files that are not liked models on Civitai by checksum, so they get tagged and previewed too |
+| `-local` | off | Also look up model files that are not liked models on Civitai by checksum, so they get tagged and previewed too. With `-base`, only files whose name, folder or record says they are for those bases |
 | `-guess` | off | Tag model files Civitai does not know from the base model their own metadata names |
-| `-checksum` | off | Checksum every model file with none on record (files that could be a liked file, or a copy of another, are checksummed anyway) |
+| `-checksum` | off | Checksum every model file with none on record (files that could be a liked file, or a copy of another, are checksummed anyway). With `-base`, only files that matter to those base models, in both cases |
 | `-ea` | off | Retry early access versions refused before; with `-all`, also do a normal run |
 | `-yes` | off | Go ahead without asking |
 | `-n` | off | Show the plan; change nothing |
@@ -591,6 +595,21 @@ Start with `-n` to see the plan before anything is written. Ctrl+C stops cleanly
 `-rename-only` cannot be combined with `-previews-only` or `-ea`, and `-previews-only` cannot be combined with `-ea`.
 
 Every run lists the other base models found in your likes that are not downloaded, and says per base model how many files are on disk and how many are to download.
+
+### Preferred file types
+
+Many models come in several forms of one version (`fp8`, `bf16`, GGUF...). `-prefer fp8,bf16` downloads the fp8 file, or the bf16 one if there is no fp8. Save it with `moflo -set-conf -prefer fp8,bf16`, or set `"prefer"` under `settings` in the [config file](#config-file), or under one base model for that base only.
+
+- `fp8`, `fp16`, `bf16`, `fp32`, `int8` and `nf4` go by the precision Civitai gives the file; `gguf` takes any GGUF. Any other word is looked for in the file name: `q8_0`, `convrot`, `aio`.
+- Of several files of one type, Civitai's main file is taken, else the smallest.
+- When a version has none of them, or nothing is set, Civitai's main file is downloaded.
+- It only chooses downloads. A version you already have in any form is not downloaded again in another.
+
+### Downloading somewhere else
+
+`moflo -download-to <folder>` puts this run's downloads and their previews straight into `<folder>`, with no subfolders, and does not check disk space. The folder must exist. Only what is neither in the models folder nor anywhere under `<folder>` is downloaded, and the other flags (`-base`, `-name`, `-previews`, `-ea`...) apply as usual. If the disk fills up the run stops; the next one resumes the partial file.
+
+Files you already have are not renamed, cleaned up or given previews. A newer version still follows the model's [`update`](#updates): with `replace`, the older version is removed from the models folder once the new file checks out. The folder is never saved as a default, and a later run without the flag does not look in it, so models left there are downloaded again. It cannot be combined with `-rename`, `-rename-only`, `-restore-names`, `-previews-only` or `-checksum-only`; `-local`, `-guess` and `-preview-info` are ignored.
 
 ### Config file
 
@@ -611,6 +630,7 @@ The file looks like this (the `help` section, written by the tool, explains ever
     "models": "/home/jetson/ComfyUI/models",
     "tag": "front",
     "previews": 1,
+    "prefer": "fp8,bf16",
     "yes": false
   },
   "bases": {
@@ -618,6 +638,7 @@ The file looks like this (the `help` section, written by the tool, explains ever
       "name": "Flux.1 D",
       "download": true,
       "previews": 3,
+      "prefer": "gguf",
       "models": {
         "10": { "name": "Amanita", "type": "LORA", "download": true, "update": "replace", "status": "on disk",
                 "version": "v1-flux", "file": "loras/flux1_dev_Amanita.safetensors", "updated": "2026-10-16" },
@@ -629,12 +650,13 @@ The file looks like this (the `help` section, written by the tool, explains ever
       "name": "SDXL 1.0",
       "download": true,
       "previews": null,
+      "prefer": null,
       "models": {
         "10": { "name": "Amanita", "type": "LORA", "download": false, "update": "replace",
                 "status": "skipped: not downloaded: \"download\" is false for it in the config" }
       }
     },
-    "pony": { "name": "Pony", "download": false, "previews": null, "models": {
+    "pony": { "name": "Pony", "download": false, "previews": null, "prefer": null, "models": {
         "10": { "name": "Amanita", "type": "LORA", "download": true, "update": "never", "status": "base model not downloaded" } } }
   }
 }
@@ -646,6 +668,7 @@ The file looks like this (the `help` section, written by the tool, explains ever
 | `newBaseModels` | `ask`, `download` or `skip` | |
 | `bases.<base>.download` | `true` / `false` (`null`: not chosen yet, asked about) | Your answer to the numbered list |
 | `bases.<base>.previews` | A number for this base only; `null` uses the setting. A `-previews` flag on the command line wins. | |
+| `bases.<base>.prefer` | [Preferred file types](#preferred-file-types) for this base only, as in `"fp8,bf16"`; `null` uses the setting. A `-prefer` flag on the command line wins. | |
 | `bases.<base>.models.<id>.download` | `false` keeps this liked model from being downloaded for this base | `true` for a model met for the first time |
 | `bases.<base>.models.<id>.update` | What a newer version than the one on disk does: `replace`, `keep` or `never` (see [Updates](#updates)) | `replace` for a model met for the first time |
 | `bases.<base>.models.<id>` other fields | | Name, type, status, version, file, date of the last change (for the newest version); `versions`: name, status and file of each version handled, by version id |

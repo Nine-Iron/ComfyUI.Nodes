@@ -4,12 +4,13 @@
 // The model changes slowest of all sweep settings (order -1), so each model is
 // loaded once per pass over the rest.
 import { app } from "../../scripts/app.js";
+import { api } from "../../scripts/api.js";
 
 // Shared sweep engine. Sampler Sweep, LoRA Strength Sweep and Checkpoint Sweep
 // each ship a copy; whichever loads first creates it and the others register
 // into it, so all sweep nodes in a workflow share one counter (a full grid of
 // runs). Keep the copies identical and bump ENGINE_VERSION in all of them.
-const ENGINE_VERSION = 10;
+const ENGINE_VERSION = 11;
 
 function createEngine(app, previous) {
   previous?.stop?.(); // an older engine's graph watcher
@@ -351,6 +352,39 @@ function createEngine(app, previous) {
     }
   }
 
+  // An image has to make itself again: its workflow already holds the values its
+  // run used, so a sweep left on would replace them on the next run. The copy of
+  // the workflow sent with each run (and saved in the image) has every sweep node
+  // switched off; the open workflow keeps sweeping.
+  function sweepsOff(workflow) {
+    const out = structuredClone(workflow);
+    const lists = [out.nodes, ...(out.definitions?.subgraphs ?? []).map((s) => s.nodes)];
+    for (const n of lists.flatMap((l) => l ?? [])) {
+      if (!KINDS[n.type]) continue;
+      if (Array.isArray(n.widgets_values)) n.widgets_values[0] = false; // enabled, the first widget
+      if (n.widgets_values_named) n.widgets_values_named.enabled = false;
+    }
+    return out;
+  }
+  const queuePrompt = api.queuePrompt;
+  api.queuePrompt = function (number, data, ...rest) {
+    const sent = data?.workflow ? { ...data, workflow: sweepsOff(data.workflow) } : data;
+    return queuePrompt.call(this, number, sent, ...rest);
+  };
+
+  // Images saved before that still have their sweeps on: off when one is loaded.
+  let loadingImage = 0;
+  const handleFile = app.handleFile;
+  app.handleFile = async function (file) {
+    const image = /^(image|video)\//.test(file?.type ?? "");
+    if (image) loadingImage++;
+    try {
+      return await handleFile.apply(this, arguments);
+    } finally {
+      if (image) loadingImage--;
+    }
+  };
+
   const later = (graph) => setTimeout(() => previewAll(graph ?? app.graph), 0);
 
   function setup(nodeType) {
@@ -394,6 +428,7 @@ function createEngine(app, previous) {
     const configure = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function () {
       const r = configure?.apply(this, arguments);
+      if (loadingImage) widget(this, "enabled").value = false;
       later(this.graph);
       return r;
     };
