@@ -111,7 +111,7 @@ import (
 )
 
 const (
-	version       = "2026.12.22-3" // bumped with every build handed out
+	version       = "2026.12.23-1" // bumped with every build handed out
 	userAgent     = "moflo/" + version
 	sizeSlack     = 1024             // bytes; the API reports sizes in KB
 	stallTimeout  = 2 * time.Minute  // abort a download that stops sending data
@@ -2450,28 +2450,33 @@ func (c *client) versionDetails(ctx context.Context, id int64) (apiVersion, erro
 	return v, err
 }
 
-// applyEarlyAccess looks up the early access state of everything about to be
-// downloaded and holds back versions refused before, until their early access
-// ends or -ea asks for another try.
-func applyEarlyAccess(ctx context.Context, c *client, st *stateFile, items []item, retry bool, now time.Time) {
+// updateAccess refreshes the version's early access state from Civitai. Only
+// asked after a refused download, to know when to try again.
+func (c *client) updateAccess(ctx context.Context, it *item) {
+	d, err := c.versionDetails(ctx, it.ver.ID)
+	if err != nil {
+		return
+	}
+	if d.Availability != "" {
+		it.ver.Availability = d.Availability
+	}
+	if d.EarlyAccessEndsAt != "" {
+		it.ver.EarlyAccessEndsAt = d.EarlyAccessEndsAt
+	}
+	if d.UsageControl != "" {
+		it.ver.UsageControl = d.UsageControl
+	}
+	it.ea = it.ver.earlyAccess(time.Now())
+}
+
+// applyEarlyAccess holds back versions refused before, until their early
+// access ends or -ea asks for another try. It goes by the likes list and the
+// recorded refusals, and asks Civitai nothing: anything else is just tried.
+func applyEarlyAccess(st *stateFile, items []item, retry bool, now time.Time) {
 	for i := range items {
 		it := &items[i]
 		if it.status != stGet {
 			continue
-		}
-		if d, err := c.versionDetails(ctx, it.ver.ID); err == nil {
-			if d.Availability != "" {
-				it.ver.Availability = d.Availability
-			}
-			if d.EarlyAccessEndsAt != "" {
-				it.ver.EarlyAccessEndsAt = d.EarlyAccessEndsAt
-			}
-			if d.UsageControl != "" {
-				it.ver.UsageControl = d.UsageControl
-			}
-		}
-		if ctx.Err() != nil {
-			return
 		}
 		it.ea = it.ver.earlyAccess(now)
 		rec := st.EarlyAccess[strconv.FormatInt(it.ver.ID, 10)]
@@ -5257,11 +5262,7 @@ func run() int {
 	}
 	notRetried := 0
 	if !*previewsOnly && !*renameOnly {
-		applyEarlyAccess(ctx, c, st, items, *eaRetry, time.Now())
-		if ctx.Err() != nil {
-			fmt.Fprintln(os.Stderr, "\nInterrupted.")
-			return 130
-		}
+		applyEarlyAccess(st, items, *eaRetry, time.Now())
 		// A newer version held back: the older one on disk stays as it is.
 		var held []item // those newer versions, for the config
 		for i, it := range items {
@@ -5844,6 +5845,7 @@ func run() int {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "    FAILED: %v\n", err)
 			if blockedByAccess(err) {
+				c.updateAccess(ctx, &it)
 				prev := st.EarlyAccess[vid]
 				rec := &eaRecord{Model: it.model.Name, Version: it.ver.Name, Tag: it.tag, Reason: err.Error(),
 					BlockedAt: time.Now().UTC(), EndsAt: it.ver.EarlyAccessEndsAt,
