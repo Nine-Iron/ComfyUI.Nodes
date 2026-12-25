@@ -5589,11 +5589,17 @@ func run() int {
 		fmt.Printf("  Frees %s.\n", human(cleanBytes))
 	}
 
-	var need int64
-	olderN := 0 // older versions the downloads replace
+	var need, partial int64 // still to fetch; already in partial files, which fetch resumes
+	olderN := 0             // older versions the downloads replace
 	for _, it := range items {
 		if it.status == stGet {
-			need += it.file.bytes()
+			size := it.file.bytes()
+			if info, err := os.Stat(it.dest + ".part"); err == nil {
+				have := min(info.Size(), size)
+				partial += have
+				size -= have
+			}
+			need += size
 			olderN += len(it.replaces)
 			if it.swap {
 				olderN++
@@ -5637,6 +5643,9 @@ func run() int {
 	}
 	if count > 0 {
 		fmt.Printf("\nTotal to download: %s", human(need))
+		if partial > 0 {
+			fmt.Printf(", %s already in partial files", human(partial))
+		}
 		if haveFree {
 			fmt.Printf("  (free on disk: %s)", human(free))
 		}
