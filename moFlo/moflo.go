@@ -29,6 +29,10 @@
 // working); "keep" downloads it and keeps the older one; "never" stays with
 // the version you have.
 //
+// Folders: Civitai calls a bare diffusion model a "Checkpoint" too, so moFlo
+// reads the header of such a file before downloading it. One with a text
+// encoder in it goes in checkpoints, one without in diffusion_models.
+//
 // Setup: create an API key at https://civitai.com/user/account and either
 // export CIVITAI_TOKEN=... or put it in ~/.config/civitai/token.
 //
@@ -111,7 +115,7 @@ import (
 )
 
 const (
-	version       = "2026.12.23-1" // bumped with every build handed out
+	version       = "2026.12.25-1" // bumped with every build handed out
 	userAgent     = "moflo/" + version
 	sizeSlack     = 1024             // bytes; the API reports sizes in KB
 	stallTimeout  = 2 * time.Minute  // abort a download that stops sending data
@@ -2553,6 +2557,8 @@ type item struct {
 	older    *item    // that older one, as it stands (stHave), for when the newer is not downloaded after all
 	replaces []string // older versions to remove once the new file checks out ("update": "replace")
 	swap     bool     // the new file has the older one's name: it takes its place at dest
+	was      string   // dest before retarget moved it to another folder; a partial download may be there
+	ifBare   string   // where it goes instead if it proves to be a bare diffusion model once downloaded; "" = settled
 }
 
 // Per liked model, what a newer version than the one on disk does.
@@ -3406,6 +3412,152 @@ func guessBase(path string) string {
 	return ""
 }
 
+// What a file Civitai calls a checkpoint has in it.
+type modelKind int
+
+const (
+	kindUnknown    modelKind = iota // not a safetensors or GGUF file, or cut short
+	kindCheckpoint                  // a diffusion model with its text encoder
+	kindDiffusion                   // no text encoder: for Load Diffusion Model
+)
+
+// textEncoders are the first parts of tensor names that belong to a text
+// encoder packed in a checkpoint.
+var textEncoders = map[string]bool{"conditioner": true, "cond_stage_model": true, "text_encoders": true, "text_encoder": true}
+
+const maxHeader = 64 << 20 // bytes; the longest safetensors header read
+
+// readKind tells a checkpoint from a bare diffusion model by the tensor names
+// at the start of the file; it reads no further than those. A VAE alone does
+// not make a checkpoint: without a text encoder it still needs one loaded.
+func readKind(r io.Reader) modelKind {
+	var head [8]byte
+	if _, err := io.ReadFull(r, head[:]); err != nil {
+		return kindUnknown
+	}
+	if string(head[:4]) == "GGUF" {
+		return kindDiffusion
+	}
+	n := binary.LittleEndian.Uint64(head[:])
+	if n < 2 || n > maxHeader {
+		return kindUnknown // a .ckpt or .pt, say
+	}
+	var header map[string]json.RawMessage
+	if err := json.NewDecoder(io.LimitReader(r, int64(n))).Decode(&header); err != nil {
+		return kindUnknown
+	}
+	delete(header, "__metadata__")
+	if len(header) == 0 {
+		return kindUnknown
+	}
+	for name := range header {
+		if part, _, _ := strings.Cut(name, "."); textEncoders[part] {
+			return kindCheckpoint
+		}
+	}
+	return kindDiffusion
+}
+
+func fileKind(path string) modelKind {
+	f, err := os.Open(path)
+	if err != nil {
+		return kindUnknown
+	}
+	defer f.Close()
+	return readKind(f)
+}
+
+// peekKind reads the start of a file on Civitai, without downloading the rest.
+func (c *client) peekKind(ctx context.Context, rawURL string) (modelKind, error) {
+	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel() // drops the connection, also when the server sends the whole file
+	resp, err := c.do(ctx, rawURL, map[string]string{"Range": fmt.Sprintf("bytes=0-%d", maxHeader+7)})
+	if err != nil {
+		return kindUnknown, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return kindUnknown, statusError(resp)
+	}
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+		return kindUnknown, errWall
+	}
+	kind := readKind(resp.Body)
+	return kind, ctx.Err()
+}
+
+// diffusionHome is where a file under checkpoints goes in diffusion_models.
+func diffusionHome(idx *index, path string) string {
+	_, rest, _ := strings.Cut(filepath.ToSlash(idx.rel(path)), "/")
+	return filepath.Join(idx.root, "diffusion_models", filepath.FromSlash(rest))
+}
+
+// retarget changes where a download goes, and its previews with it.
+func (it *item) retarget(dest string) {
+	oldBase := strings.TrimSuffix(it.dest, filepath.Ext(it.dest))
+	newBase := strings.TrimSuffix(dest, filepath.Ext(dest))
+	for i := range it.thumbs {
+		it.thumbs[i].stem = newBase + strings.TrimPrefix(it.thumbs[i].stem, oldBase)
+	}
+	it.was, it.dest = it.dest, dest
+}
+
+// partial is the partial download there is of it, "" if none.
+func (it item) partial() string {
+	for _, p := range []string{it.dest, it.was} {
+		if p != "" {
+			if info, err := os.Stat(p + ".part"); err == nil && info.Size() > 0 {
+				return p + ".part"
+			}
+		}
+	}
+	return ""
+}
+
+// sortCheckpoints looks into the files about to be downloaded to checkpoints
+// and sends those that are only a diffusion model to diffusion_models. One
+// that cannot be read now is looked at again once it is downloaded.
+func (c *client) sortCheckpoints(ctx context.Context, idx *index, items []item) error {
+	var todo []*item
+	for i := range items {
+		it := &items[i]
+		// One that takes an older version's place stays there: workflows name it.
+		if it.status == stGet && !it.swap && topFolder(idx, it.dest) == "checkpoints" {
+			todo = append(todo, it)
+		}
+	}
+	count := counter{what: "Checking what is in checkpoints to download", total: len(todo)}
+	defer count.end()
+	for _, it := range todo {
+		count.next()
+		home := diffusionHome(idx, it.dest)
+		// An earlier run's partial download has the header already.
+		kind := fileKind(it.dest + ".part")
+		if kind == kindUnknown {
+			kind = fileKind(home + ".part")
+		}
+		var err error
+		if kind == kindUnknown {
+			kind, err = c.peekKind(ctx, it.file.DownloadURL)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+		switch {
+		case kind == kindDiffusion:
+			it.retarget(home)
+			it.note = joinNote(it.note, "Civitai calls it a checkpoint, but it has no text encoder: a diffusion model")
+		case err != nil:
+			it.ifBare = home
+			it.note = joinNote(it.note, fmt.Sprintf("could not look inside yet (%v): goes to diffusion_models instead if it turns out to be only a diffusion model", err))
+		case kind == kindUnknown:
+			it.ifBare = home
+			it.note = joinNote(it.note, "its format does not show whether it is a full checkpoint; Civitai says it is")
+		}
+	}
+	return nil
+}
+
 // ggufHome moves a .gguf diffusion model out of checkpoints: ComfyUI loads
 // GGUF models from diffusion_models (Unet Loader (GGUF)), not as checkpoints.
 func ggufHome(idx *index, path string) string {
@@ -3701,10 +3853,16 @@ var (
 )
 
 // fetch downloads one file to dest via dest+".part", resuming a partial file.
-func (c *client) fetch(ctx context.Context, it item, tty bool) (string, error) {
+// A file that only now proves to be a bare diffusion model changes it.dest.
+func (c *client) fetch(ctx context.Context, it *item, tty bool) (string, error) {
 	part := it.dest + ".part"
 	if err := os.MkdirAll(filepath.Dir(it.dest), 0o755); err != nil {
 		return "", err
+	}
+	if p := it.partial(); p != "" && p != part { // begun in the folder it was first meant for
+		if err := os.Rename(p, part); err != nil {
+			return "", err
+		}
 	}
 	hasher := sha256.New()
 	var offset int64
@@ -3806,8 +3964,15 @@ func (c *client) fetch(ctx context.Context, it item, tty bool) (string, error) {
 			os.Remove(bad)
 			os.Rename(part, bad)
 			return "", fmt.Errorf("%w: kept as %s, not under its real name\n    %s", errChecksum, filepath.Base(bad),
-				mismatchDetail(it, got, pr.done, resp.Header.Get("Content-Disposition")))
+				mismatchDetail(*it, got, pr.done, resp.Header.Get("Content-Disposition")))
 		}
+	}
+	if it.ifBare != "" && fileKind(part) == kindDiffusion {
+		if err := os.MkdirAll(filepath.Dir(it.ifBare), 0o755); err != nil {
+			return "", err
+		}
+		it.retarget(it.ifBare)
+		it.ifBare = ""
 	}
 	// With swap, the older version under this name: the checked new file takes
 	// its place in one step, so the name is never missing.
@@ -3819,6 +3984,9 @@ func (c *client) fetch(ctx context.Context, it item, tty bool) (string, error) {
 		return "", err
 	}
 	os.Remove(it.dest + ".unverified") // an earlier bad download of it, now replaced
+	if it.was != "" {
+		os.Remove(it.was + ".unverified")
+	}
 	return got, nil
 }
 
@@ -3851,7 +4019,7 @@ func mismatchDetail(it item, got string, size int64, disposition string) string 
 	return strings.Join(parts, "; ")
 }
 
-func (c *client) fetchWithRetry(ctx context.Context, it item, tty bool) (string, error) {
+func (c *client) fetchWithRetry(ctx context.Context, it *item, tty bool) (string, error) {
 	var last error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		sum, err := c.fetch(ctx, it, tty)
@@ -5297,6 +5465,12 @@ func run() int {
 		}
 		items = kept
 	}
+	if *downloadTo == "" { // before the plan is shown, so it names the right folder
+		if err := c.sortCheckpoints(ctx, idx, items); err != nil {
+			fmt.Fprintln(os.Stderr, "\nInterrupted. Nothing downloaded.")
+			return 130
+		}
+	}
 	if *downloadTo != "" { // only downloads: files you have are left as they are
 		for i := range items {
 			if items[i].status == stHave {
@@ -5594,7 +5768,7 @@ func run() int {
 	for _, it := range items {
 		if it.status == stGet {
 			size := it.file.bytes()
-			if info, err := os.Stat(it.dest + ".part"); err == nil {
+			if info, err := os.Stat(it.partial()); err == nil {
 				have := min(info.Size(), size)
 				partial += have
 				size -= have
@@ -5845,7 +6019,8 @@ func run() int {
 		}
 		done++
 		fmt.Printf("\n[%d/%d] %s  ->  %s\n", done, count, label(it), idx.show(it.dest))
-		sum, err := c.fetchWithRetry(ctx, it, tty)
+		planned := it.dest
+		sum, err := c.fetchWithRetry(ctx, &it, tty)
 		if ctx.Err() != nil {
 			fmt.Fprintln(os.Stderr, "\nInterrupted. The partial file is kept and the next run resumes it.")
 			return 130
@@ -5884,6 +6059,9 @@ func run() int {
 		}
 		delete(st.EarlyAccess, vid)
 		ok++
+		if it.dest != planned {
+			fmt.Printf("    no text encoder in it, so a diffusion model: put in %s\n", idx.show(it.dest))
+		}
 		cfg.note(it, "on disk", idx.rel(it.dest))
 		cfg.saveOrWarn()
 		if it.file.sha256() != "" {

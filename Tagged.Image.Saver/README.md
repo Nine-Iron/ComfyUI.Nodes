@@ -38,6 +38,8 @@ Put the `Tagged.Image.Saver` folder in `ComfyUI/custom_nodes/` (or symlink it th
 | `panel_width` | 0 | Panel width in px. 0 = auto (35% of the image width, at least 320). |
 | `panel_font_size` | 0 | Panel font size in px. 0 = auto (image height / 40, at least 14). |
 
+The optional `piped_metadata` input takes metadata from another image. See **Piped metadata** below.
+
 Outputs: `images` (passthrough) and `path` (the resolved prefix). The resolved prefix also shows in the node's `last_saved` field after each run.
 
 ## Tokens
@@ -73,6 +75,24 @@ exiftool -csv -Model -Lora -Seed -r output/ > runs.csv
 - `essentials + workflow` (default): the fields above plus `Workflow`, so dragging the image into ComfyUI still loads the workflow.
 - `essentials`: the fields only. Smallest file. ComfyUI can't reload the workflow from the image.
 - `full (ComfyUI default)`: the fields plus ComfyUI's API graph and workflow. The positive text is stored as `Positive` here, because exiftool also shows ComfyUI's graph as `Prompt`.
+
+## Piped metadata
+
+To keep the original's info when upscaling or reworking a picture, load it with **Load Image with Metadata (Image Saver)** (from the ComfyUI-Image-Saver pack) and connect its `metadata` output to `piped_metadata`. Output from **Edit Metadata** and **Image Saver Metadata** works too.
+
+The node then lists everything in that metadata with a checkbox each: prompt, negative, LoRAs, model, hashes, sampler, steps, seed, VAE and whatever else the file holds. All are on by default.
+
+- **On**: the piped value is saved, even when this run has its own.
+- **Off**: this run's own value is saved, or nothing if it has none.
+- What the piped metadata doesn't have is filled in from this run.
+
+The folder/filename tokens and the model panel use the same values. `Size` is an item like the others, so an upscale records the original's size unless you switch it off.
+
+**Hashes** already in the metadata are kept. A missing model or LoRA hash is worked out from the local file, so the saved image links on Civitai without running `hashes.py` against the original. The first time takes about a minute for a 12 GB model, then it is cached. A hash is left out when its model or LoRA isn't the one being saved, when the file isn't found, when several different files share the name, or for depth models.
+
+The list normally appears as soon as you connect. When the loader can't be reached from the node (it is in another subgraph, or its file name comes from a link), it appears after the first run. After an Edit Metadata node, the edited values show after the run. Through the HTTP API, `piped_off` takes the names to switch off, comma-separated.
+
+Not carried over, because the loader doesn't pass it on: a LoRA's separate clip strength, and the LoRAs of images that have no `parameters` text (ComfyUI's stock Save Image).
 
 ## Civitai copies (hashes.py)
 

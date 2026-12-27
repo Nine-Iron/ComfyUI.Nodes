@@ -88,5 +88,10 @@
   "size": 22433528,
   "mtime": 1794296648.7737396,
   "v3": "6ff44447221b347c1315927c08b9379f8288c7e03d2ab1a7f2b28c2ef069d982"
+ },
+ "/home/jetson/ComfyUI/models/loras/krea2_ta86_inkriot_V2.safetensors": {
+  "size": 228588904,
+  "mtime": 1797730068.0321732,
+  "v3": "9c07707fd75397abff83add9ed52eac4fc771b1b8c51a9bb16852ac22e1f0264"
  }
 }

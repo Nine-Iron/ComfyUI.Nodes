@@ -432,8 +432,11 @@ def clean_segment(segment: str) -> str:
 
 def build_prefix(prompt, node_id, template=DEFAULT_TEMPLATE, workflow_name="",
                  sampler_pick="nearest", lora_name_max=40, no_lora_text="nolora",
-                 ignore_classes="", width=0, height=0, return_types=None, now=None):
-    """Return (filename_prefix, info) for ComfyUI's get_save_image_path."""
+                 ignore_classes="", width=0, height=0, return_types=None, now=None,
+                 overrides=None):
+    """Return (filename_prefix, info) for ComfyUI's get_save_image_path.
+    overrides {"fields": {token: value}, "loras": [...]} replace what the graph says, in
+    the path only (metadata piped in from another image)."""
     prompt = prompt or {}
     save_id = str(node_id)
     now = now or datetime.datetime.now()
@@ -457,6 +460,9 @@ def build_prefix(prompt, node_id, template=DEFAULT_TEMPLATE, workflow_name="",
         path_fields = harvest_fields(prompt, via, ignored)
         vdist = upstream_distances(prompt, via)
         path_loras = collect_loras(prompt, vdist, via, ignored, return_types)
+    if overrides:
+        path_fields = {**path_fields, **(overrides.get("fields") or {})}
+        path_loras = overrides.get("loras") or path_loras
 
     name = str(workflow_name or "").strip()
     if not name or name.lower() == "auto":
