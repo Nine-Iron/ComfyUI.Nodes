@@ -72,6 +72,8 @@ def _without_pipe(prompt, unique_id):
     return {**prompt, str(unique_id): {**node, "inputs": inputs}}
 
 
+# ComfyUI-Image-Saver's metadata, LoneCat's LC Save Metadata and LC Pipe, Image Saver's own pipe.
+PIPED_TYPES = "METADATA,LC_SAVE_META,LC_PIPE,IMAGESAVER_PIPE"
 METADATA_MODES = ["essentials + workflow", "essentials", "full (ComfyUI default)"]
 
 
@@ -145,8 +147,9 @@ class TaggedImageSaver(SaveImage):
                     "default": 0, "min": 0, "max": 200,
                     "tooltip": "Panel font size in pixels. 0 = auto (image height / 40, at least 14).",
                 }),
-                "piped_metadata": ("METADATA", {
-                    "tooltip": "Metadata from another image, e.g. Load Image with Metadata. Every item in it "
+                "piped_metadata": (PIPED_TYPES, {
+                    "tooltip": "Metadata from another node: Load Image with Metadata, LC Save Metadata, an LC "
+                               "Pipe or an Image Saver pipe. Every item in it "
                                "gets a checkbox on this node: ticked = saved with this image, unticked = this "
                                "run's own value instead. Missing model and LoRA hashes are worked out.",
                 }),

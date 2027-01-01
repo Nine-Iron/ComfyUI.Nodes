@@ -1,6 +1,7 @@
 """Metadata piped into the Tagged Image Saver from "Load Image with Metadata" and the like.
 
-The METADATA object (ComfyUI-Image-Saver) becomes an ordered list of (name, value) items,
+Takes ComfyUI-Image-Saver's METADATA object, or the dict behind its IMAGESAVER_PIPE, LoneCat's
+LC_SAVE_META (LC Save Metadata) or LC_PIPE. Each becomes an ordered list of (name, value) items,
 one checkbox each on the node. Ticked items replace this run's values, unticked ones don't;
 what the source lacks comes from this run. No ComfyUI imports, so it can be tested alone.
 """
@@ -94,10 +95,68 @@ def _items(positive, negative, settings):
     return [(k, v) for k, v in out if v]
 
 
+def _plain(source, *keys):
+    """The first of these keys that holds text or a number, as text. Pipes also carry models,
+    images and conditioning, which are never metadata."""
+    for key in keys:
+        value = source.get(key)
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool) and str(value).strip():
+            return fmt_num(value).strip()
+    return ""
+
+
+def _positive(text):
+    """'' for the 0 and -1 that mean "not set" in these pipes."""
+    number = as_float(text)
+    return "" if number is not None and number <= 0 else text
+
+
+def _lc_save_meta(meta):
+    """LC Save Metadata. Its settings line is read whole, for extra_params and Civitai resources."""
+    positive, negative = _plain(meta, "positive"), _plain(meta, "negative")
+    text = _plain(meta, "parameters")
+    for start in (positive, "Negative prompt: " + negative if negative else ""):
+        if start and text.startswith(start):
+            text = text[len(start):].lstrip("\n")
+    # Its Size is the generation size unless typed in; LC Save Image writes the saved size too.
+    size = [_positive(_plain(meta, k)) for k in ("width_override", "height_override")]
+    settings = [(k, v) for k, v in split_settings(text.replace("\n", " ")) if k not in ("Size", "Model")]
+    models = ", ".join(model_stem(m.strip()) for m in _plain(meta, "models").split(",") if m.strip())
+    return positive, negative, settings + [("Size", "x".join(size) if all(size) else ""), ("Model", models)]
+
+
+def _lc_pipe(pipe):
+    """LoneCat's workflow pipe. 'positive' and 'negative' are conditioning here, not text."""
+    seed = _plain(pipe, "seed")
+    return _plain(pipe, "positive_prompt"), _plain(pipe, "negative_prompt"), [
+        ("Steps", _positive(_plain(pipe, "total_steps", "steps"))),
+        ("Sampler", _plain(pipe, "sampler_name", "sampler")),
+        ("Schedule type", _plain(pipe, "scheduler", "scheduler_name")),
+        ("CFG scale", _positive(_plain(pipe, "cfg_1", "cfg"))), ("Seed", "" if seed.startswith("-") else seed),
+        ("Denoising strength", _positive(_plain(pipe, "denoise")))]
+
+
+def _imagesaver_pipe(pipe):
+    """Image Saver's own pipe: the inputs of its metadata node, 'unknown' being the unset prompt."""
+    config = pipe.get("metadata_config")
+    config = config if isinstance(config, dict) else {}
+    text = lambda key: "" if _plain(config, key) == "unknown" else _plain(config, key)
+    size = [_positive(_plain(config, k)) for k in ("width", "height")]
+    return text("positive"), text("negative"), [
+        ("Steps", _plain(config, "steps")), ("Sampler", _plain(config, "sampler_name")),
+        ("Schedule type", _plain(config, "scheduler_name")), ("CFG scale", _plain(config, "cfg")),
+        ("Seed", _plain(config, "seed_value", "seed")), ("Size", "x".join(size) if all(size) else ""),
+        ("Model", model_stem(_plain(config, "modelname"))), ("Denoising strength", _plain(config, "denoise"))]
+
+
 def _source(metadata):
-    """(positive, negative, settings) of a METADATA object, or None."""
+    """(positive, negative, settings) of whatever was piped in, or None."""
     if metadata is None:
         return None
+    if isinstance(metadata, dict):
+        if metadata.get("_type") == "LC_SAVE_META":
+            return _lc_save_meta(metadata)
+        return _imagesaver_pipe(metadata) if "metadata_config" in metadata else _lc_pipe(metadata)
     params = getattr(metadata, "a111_params", "") or ""
     if params.strip():
         return split_params(params)
@@ -110,7 +169,7 @@ def _source(metadata):
 
 
 def items_from(metadata):
-    """[(name, value)] for everything the METADATA object holds."""
+    """[(name, value)] for everything the piped metadata holds."""
     source = _source(metadata)
     return _items(*source) if source else []
 

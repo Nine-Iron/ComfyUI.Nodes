@@ -80,6 +80,16 @@ exiftool -csv -Model -Lora -Seed -r output/ > runs.csv
 
 To keep the original's info when upscaling or reworking a picture, load it with **Load Image with Metadata (Image Saver)** (from the ComfyUI-Image-Saver pack) and connect its `metadata` output to `piped_metadata`. Output from **Edit Metadata** and **Image Saver Metadata** works too.
 
+These also connect to `piped_metadata`:
+
+| From | Notes |
+|---|---|
+| **LC Save Metadata** (LoneCat) | Everything on it, including `extra_params` and the Civitai link. |
+| **LC Pipe** (LoneCat: Pipe In / Edit, Aspect Ratio, Sampler Configure, ...) | Prompts, seed, steps, CFG, sampler, scheduler and denoise. |
+| **Image Saver pipe** | The metadata half of the pipe. Its file name settings, `custom`, `clip_skip` and `additional_hashes` are not used. |
+
+LoneCat's nodes carry the size the picture was generated at, so `Size` is the saved image's own size, unless you typed both a width and a height on LC Save Metadata. The model, LoRAs and VAE usually aren't in these pipes and come from this run.
+
 The node then lists everything in that metadata with a checkbox each: prompt, negative, LoRAs, model, hashes, sampler, steps, seed, VAE and whatever else the file holds. All are on by default.
 
 - **On**: the piped value is saved, even when this run has its own.
@@ -90,7 +100,7 @@ The folder/filename tokens and the model panel use the same values. `Size` is an
 
 **Hashes** already in the metadata are kept. A missing model or LoRA hash is worked out from the local file, so the saved image links on Civitai without running `hashes.py` against the original. The first time takes about a minute for a 12 GB model, then it is cached. A hash is left out when its model or LoRA isn't the one being saved, when the file isn't found, when several different files share the name, or for depth models.
 
-The list normally appears as soon as you connect. When the loader can't be reached from the node (it is in another subgraph, or its file name comes from a link), it appears after the first run. After an Edit Metadata node, the edited values show after the run. Through the HTTP API, `piped_off` takes the names to switch off, comma-separated.
+The list normally appears as soon as you connect. When the loader can't be reached from the node (it is in another subgraph, or its file name comes from a link), it appears after the first run. The same goes for LoneCat's nodes and the Image Saver pipe. After an Edit Metadata node, the edited values show after the run. Through the HTTP API, `piped_off` takes the names to switch off, comma-separated.
 
 Not carried over, because the loader doesn't pass it on: a LoRA's separate clip strength, and the LoRAs of images that have no `parameters` text (ComfyUI's stock Save Image).
 
